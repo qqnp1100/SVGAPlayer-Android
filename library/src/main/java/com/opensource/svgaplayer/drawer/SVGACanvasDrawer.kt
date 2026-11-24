@@ -57,6 +57,15 @@ internal class SVGACanvasDrawer(videoItem: SVGAVideoEntity, val dynamicItem: SVG
     private var viewportWidth = 0
     private var viewportHeight = 0
 
+    // Bitmap layers can draw immediately after their pixels are ready. Keep preparation for
+    // text caches and for bindings that can update state or invoke callbacks during drawing.
+    fun needsFramePreRecording(): Boolean = videoItem.resource?.isBitmapOnly != true ||
+        dynamicItem.isTextDirty || dynamicItem.dynamicText.isNotEmpty() ||
+        dynamicItem.dynamicStaticLayoutText.isNotEmpty() || dynamicItem.dynamicBoringLayoutText.isNotEmpty() ||
+        dynamicItem.dynamicDrawer.isNotEmpty() || dynamicItem.dynamicDrawerSized.isNotEmpty() ||
+        dynamicItem.dynamicIClickArea.isNotEmpty() ||
+        dynamicItem.dynamicInAnimatedImage.isNotEmpty() || dynamicItem.dynamicOutAnimatedImage.isNotEmpty()
+
     override fun drawFrame(canvas: Canvas, frameIndex: Int, scaleType: ImageView.ScaleType) {
         renderFrame(canvas, frameIndex, scaleType, canvas.width, canvas.height, System.nanoTime(), true)
     }

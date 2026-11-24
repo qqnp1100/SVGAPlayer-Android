@@ -19,7 +19,10 @@ import java.util.zip.InflaterInputStream
 import java.util.zip.ZipInputStream
 
 /** Shared animation data and immutable pixels. Mutable pooled pixels belong to presentations. */
-class SvgaResource private constructor(private val data: SVGAVideoEntity) {
+class SvgaResource private constructor(
+    private val data: SVGAVideoEntity,
+    internal val isBitmapOnly: Boolean,
+) {
     val width get() = data.videoSize.width.toInt()
     val height get() = data.videoSize.height.toInt()
     val frames get() = data.frames
@@ -195,13 +198,25 @@ class SvgaResource private constructor(private val data: SVGAVideoEntity) {
                 }
             }
             val scratch = Path()
-            video.spriteList.forEach { sprite -> sprite.frames.forEach { frame ->
-                job.ensureActive()
-                frame.shapes.forEach { it.buildPath() }
-                frame.maskPath?.buildPath(scratch)
-            } }
+            var isBitmapOnly = true
+            video.spriteList.forEach { sprite ->
+                if (sprite.imageKey?.endsWith(".matte") == true || !sprite.matteKey.isNullOrEmpty()) {
+                    isBitmapOnly = false
+                }
+                sprite.frames.forEach { frame ->
+                    job.ensureActive()
+                    frame.shapes.forEach {
+                        isBitmapOnly = false
+                        it.buildPath()
+                    }
+                    frame.maskPath?.let {
+                        isBitmapOnly = false
+                        it.buildPath(scratch)
+                    }
+                }
+            }
             // Lazy images retain their bytes independently of temporary staging files.
-            val resource = SvgaResource(video)
+            val resource = SvgaResource(video, isBitmapOnly)
             resource.audioTracks = video.movieItem?.audios.orEmpty().mapNotNull { audio ->
                 images[audio.audioKey]?.let { SvgaAudioTrack(it.toByteArray(), audio.startFrame ?: 0,
                     audio.endFrame ?: video.frames, audio.startTime ?: 0) }
@@ -231,7 +246,7 @@ class SvgaRenderer internal constructor(private val video: SVGAVideoEntity, val 
         if (released) return
         video.deferredImages?.prepare(0)
         synchronized(drawer) {
-            if (released) return
+            if (released || !drawer.needsFramePreRecording()) return
             val picture = android.graphics.Picture()
             val canvas = picture.beginRecording(width, height)
             try { drawer.renderFrame(canvas, 0, ImageView.ScaleType.FIT_XY, width, height, 0) }

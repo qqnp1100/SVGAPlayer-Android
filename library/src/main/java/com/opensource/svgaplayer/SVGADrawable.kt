@@ -64,7 +64,7 @@ class SVGADrawable(val videoItem: SVGAVideoEntity, val dynamicItem: SVGADynamicE
     fun prepare(width: Int, height: Int) {
         if (!released) videoItem.deferredImages?.preparePlayback(currentFrame)
         synchronized(drawer) {
-            if (released) return
+            if (released || !drawer.needsFramePreRecording()) return
             val picture = android.graphics.Picture()
             val canvas = picture.beginRecording(width, height)
             val frame = currentFrame

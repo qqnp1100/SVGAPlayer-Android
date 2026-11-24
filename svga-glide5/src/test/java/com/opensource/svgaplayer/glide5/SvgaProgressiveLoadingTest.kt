@@ -223,6 +223,32 @@ class SvgaProgressiveLoadingTest {
         } finally { release.countDown(); blocker.join(); presentation.clear() }
     }
 
+    @Test fun bitmapOnlyPreparationLoadsPixelsWithoutRendering() = runBlocking {
+        val source = temporary.newFile("bitmap-only.svga").apply { writeBytes(fixture(singleUseOnly = true)) }
+        val request = request(source)
+        val presentation = drawable(engine.acquire(request))
+        val renderer = engine.acquire(request.copy(progressive = false)).newRenderer()
+        val actual = Bitmap.createBitmap(65, 63, Bitmap.Config.ARGB_8888)
+        val expected = Bitmap.createBitmap(65, 63, Bitmap.Config.ARGB_8888)
+        try {
+            assertFalse(presentation.isFrameReady(0))
+            presentation.prepare(65, 63)
+            renderer.prepare(65, 63)
+            assertTrue(presentation.isFrameReady(0))
+            for (owner in listOf(presentation, renderer)) {
+                val drawer = checkNotNull(field(owner, "drawer"))
+                assertEquals("Preparation must not render the frame", 0, field(drawer, "viewportWidth"))
+            }
+
+            presentation.draw(Canvas(actual))
+            renderer.draw(Canvas(expected), 65, 63, 0, 0L)
+            assertNotEquals(Color.TRANSPARENT, actual.getPixel(32, 31))
+            assertTrue(expected.sameAs(actual))
+        } finally {
+            presentation.clear(); renderer.close(); actual.recycle(); expected.recycle()
+        }
+    }
+
     @Test fun lruReservesFuturePixelsAndSeparatesDecodeModes() = runBlocking {
         val firstFile = file("first.svga"); val secondFile = file("second.svga")
         val weight = engine.acquire(request(firstFile)).sizeBytes
