@@ -12,6 +12,10 @@ internal class SVGAVideoSpriteFrameEntity private constructor(
     val maskPath: SVGAPathEntity?,
     shapes: List<SVGAVideoShapeEntity>,
 ) {
+    // Both JSON and protobuf frames are interned during decoding. Keep the original
+    // mask intact for software rendering, vector layers and all fallback transforms.
+    val bitmapClip = maskPath?.let { SvgaBitmapClip.fromPathData(it.pathData) }
+
     var shapes: List<SVGAVideoShapeEntity> = shapes
         private set
 

@@ -2,6 +2,20 @@
 
 该版本把下载、缓存、解码和播放实例分开。Android View 和原生 Compose 默认共用进程内的 `SvgaEngine`；同来源、兼容缓存策略的请求合并下载，同尺寸的资源准备进一步合并。Compose 直接绘制 Canvas，通过 `withFrameNanos` 驱动，不创建 Android View 或 Drawable。
 
+## 位图遮罩优化
+
+默认开启。Android 9 及以上的硬件加速画布可优化椭圆和部分凸多边形位图遮罩。需要保留原始遮罩边缘时，可在应用初始化时或播放过程中关闭。
+
+```kotlin
+import com.opensource.svgaplayer.SvgaRenderOptions
+
+SvgaRenderOptions.bitmapClipOptimizationEnabled = false
+```
+
+Java 可调用 `SvgaRenderOptions.setBitmapClipOptimizationEnabled(false)`。传入 `true` 恢复优化。
+
+此开关在进程内对 View、Compose 和独立 Renderer 生效，每次绘制一帧时读取一次。切换后无需重新加载资源，已暂停的画面在下次重绘时更新。解析阶段仍保留原始路径和可用的优化数据。软件绘制、矢量图形和文字始终使用原始路径。
+
 ## Bitmap 解码与内存
 
 基础图片支持进程级默认配置和单次加载覆盖。建议在 Application 初始化时设置全局默认：

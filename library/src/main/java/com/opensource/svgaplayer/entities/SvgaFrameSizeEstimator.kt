@@ -11,7 +11,7 @@ internal class SvgaFrameSizeEstimator {
     private val seen = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
 
     fun payloadBytes(frame: SVGAVideoSpriteFrameEntity): Long =
-        bytes(frame.maskPath) + bytes(frame.shapes)
+        bytes(frame.maskPath) + (frame.bitmapClip?.estimatedBytes ?: 0L) + bytes(frame.shapes)
 
     private fun bytes(value: Any?): Long {
         if (value == null || value === JSONObject.NULL || !seen.add(value)) return 0

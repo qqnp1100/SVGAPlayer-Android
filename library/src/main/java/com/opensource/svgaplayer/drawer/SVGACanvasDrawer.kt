@@ -9,6 +9,7 @@ import com.opensource.svgaplayer.SVGADynamicEntity
 import com.opensource.svgaplayer.SVGADynamicImage
 import com.opensource.svgaplayer.SVGASoundManager
 import com.opensource.svgaplayer.SVGAVideoEntity
+import com.opensource.svgaplayer.SvgaRenderOptions
 import com.opensource.svgaplayer.entities.SVGAVideoShapeEntity
 import com.opensource.svgaplayer.entities.SvgaFrameTransform
 import com.opensource.svgaplayer.utils.log.LogUtils
@@ -82,6 +83,8 @@ internal class SVGACanvasDrawer(videoItem: SVGAVideoEntity, val dynamicItem: SVG
         if (viewportWidth <= 0 || viewportHeight <= 0) {
             return
         }
+        val optimizeBitmapClips = SvgaRenderOptions.bitmapClipOptimizationEnabled &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && canvas.isHardwareAccelerated
         frameTimeNanos = timeNanos
         scaleInfo.performScaleType(width.toFloat(), height.toFloat(), videoItem.videoSize.width.toFloat(), videoItem.videoSize.height.toFloat(), scaleType)
         if (legacyAudio && frameChangeGate.shouldProcess(frameIndex)) {
@@ -107,19 +110,20 @@ internal class SVGACanvasDrawer(videoItem: SVGAVideoEntity, val dynamicItem: SVG
             sprites.forEachIndexed { index, sprite ->
                 if (sprite.imageKey?.endsWith(".matte") == true) return@forEachIndexed
                 if (matteSprites.isEmpty()) {
-                    drawSprite(sprite, canvas, frameIndex)
+                    drawSprite(sprite, canvas, frameIndex, optimizeBitmapClips)
                     return@forEachIndexed
                 }
                 if (isMatteBegin(index, sprites)) {
                     saveID = canvas.saveLayer(0f, 0f, viewportWidth.toFloat(), viewportHeight.toFloat(), null)
                 }
-                drawSprite(sprite, canvas, frameIndex)
+                drawSprite(sprite, canvas, frameIndex, optimizeBitmapClips)
                 if (isMatteEnd(index, sprites)) {
                     matteSprites[sprite.matteKey]?.let { matte ->
                         val matteCanvas = sharedValues.shareMatteCanvas(viewportWidth, viewportHeight)
                         val bitmap = sharedValues.sharedMatteBitmap()
                         if (matteCanvas != null && bitmap != null) {
-                            drawSprite(matte, matteCanvas, frameIndex)
+                            // The matte is rendered into a software bitmap even on a hardware canvas.
+                            drawSprite(matte, matteCanvas, frameIndex, optimizeBitmapClips = false)
                             canvas.drawBitmap(bitmap, 0f, 0f, sharedValues.shareMattePaint())
                         }
                     }
@@ -357,13 +361,13 @@ internal class SVGACanvasDrawer(videoItem: SVGAVideoEntity, val dynamicItem: SVG
         }
     }
 
-    private fun drawSprite(sprite: SVGADrawerSprite, canvas: Canvas, frameIndex: Int) {
-        drawImage(sprite, canvas, frameIndex)
+    private fun drawSprite(sprite: SVGADrawerSprite, canvas: Canvas, frameIndex: Int, optimizeBitmapClips: Boolean) {
+        drawImage(sprite, canvas, frameIndex, optimizeBitmapClips)
         drawShape(sprite, canvas)
         drawDynamic(sprite, canvas, frameIndex)
     }
 
-    private fun drawImage(sprite: SVGADrawerSprite, canvas: Canvas, frameIndex: Int) {
+    private fun drawImage(sprite: SVGADrawerSprite, canvas: Canvas, frameIndex: Int, optimizeBitmapClips: Boolean) {
         val imageKey = sprite.imageKey ?: return
         val isHidden = dynamicItem.dynamicHidden[imageKey] == true
         if (isHidden) {
@@ -414,28 +418,31 @@ internal class SVGACanvasDrawer(videoItem: SVGAVideoEntity, val dynamicItem: SVG
             drawTextOnBitmap(canvas, layoutWidth.toInt(), layoutHeight.toInt(), sprite, frameMatrix)
             return
         }
-        if (sprite.frameEntity.maskPath != null) {
-            val maskPath = sprite.frameEntity.maskPath ?: return
-            canvas.save()
-            val path = this.sharedValues.sharedPath()
-            maskPath.buildPath(path)
-            path.transform(frameMatrix)
-            canvas.clipPath(path)
-            frameMatrix.preScale(
-                (layoutWidth / imageWidth).toFloat(),
-                (layoutHeight / imageHeight).toFloat()
-            )
-            if (drawingBitmap != null && !drawingBitmap.isRecycled) {
-                canvas.drawBitmap(drawingBitmap, frameMatrix, paint)
+        val clip = sprite.frameEntity.maskPath?.let { mask ->
+            val path = sharedValues.sharedPath()
+            val optimized = optimizeBitmapClips &&
+                sprite.frameEntity.bitmapClip?.addTransformed(path, frameMatrix, matrixValues) == true
+            if (!optimized) {
+                mask.buildPath(path)
+                path.transform(frameMatrix)
             }
-            canvas.restore()
-        } else {
-            frameMatrix.preScale(
-                (layoutWidth / imageWidth).toFloat(),
-                (layoutHeight / imageHeight).toFloat()
-            )
-            if (drawingBitmap != null && !drawingBitmap.isRecycled) {
+            path
+        }
+        frameMatrix.preScale(
+            (layoutWidth / imageWidth).toFloat(),
+            (layoutHeight / imageHeight).toFloat(),
+        )
+        if (drawingBitmap != null && !drawingBitmap.isRecycled) {
+            if (clip == null) {
                 canvas.drawBitmap(drawingBitmap, frameMatrix, paint)
+            } else {
+                val saveCount = canvas.save()
+                try {
+                    canvas.clipPath(clip)
+                    canvas.drawBitmap(drawingBitmap, frameMatrix, paint)
+                } finally {
+                    canvas.restoreToCount(saveCount)
+                }
             }
         }
         dynamicItem.dynamicIClickArea.let {
