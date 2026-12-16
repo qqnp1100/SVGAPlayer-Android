@@ -51,7 +51,7 @@ class SvgaBindings private constructor(private val actions: List<suspend (SVGADy
                             .setMaxLines(maxLines).setAlignment(alignment).setIncludePad(false)
                             .setEllipsize(if (ellipsize) android.text.TextUtils.TruncateAt.END else null).build()
                     }
-                    dynamic.setDynamicText(layout, key)
+                    dynamic.setDynamicText(layout, key, value)
                 } else dynamic.setDynamicText(value, paint, key)
                 dynamic.srcollTextSpace = scrollSpacing
                 dynamic.setDynamicTextScrollSpeed(key, scrollPixelsPerSecond)
@@ -64,6 +64,17 @@ class SvgaBindings private constructor(private val actions: List<suspend (SVGADy
         }
         fun text(key: String, layout: android.text.StaticLayout) {
             actions += { dynamic, _, _, _, _, _ -> dynamic.setDynamicText(layout, key) }
+        }
+        /** Pass the original text as [scrollText] if [layout] already ellipsizes it. */
+        fun text(
+            key: String,
+            layout: android.text.StaticLayout,
+            scrollPixelsPerSecond: Float,
+            scrollSpacing: Float = 10f,
+            scrollText: CharSequence = layout.text,
+        ) {
+            actions += { dynamic, _, _, _, _, _ -> dynamic.setDynamicText(layout, key, scrollText) }
+            textScroll(key, scrollPixelsPerSecond, scrollSpacing)
         }
         fun textScroll(key: String, pixelsPerSecond: Float, spacing: Float = 10f) {
             actions += { dynamic, _, _, _, _, _ ->

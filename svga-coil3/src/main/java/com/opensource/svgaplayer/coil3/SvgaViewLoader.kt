@@ -241,7 +241,7 @@ class SvgaViewHandle internal constructor(view: SVGAImageView, private var sourc
             if (visible) schedule() else view.postDelayed(visibilityCheck, 200)
         }
     }
-    fun pause() { if (closed) return; if (options.useViewControls) view.pauseAnimation(); playing = false; clock?.pause(); audio?.pause(); drawable?.setPlaybackActive(false); hostActive = false
+    fun pause() { if (closed || options.staticImage) return; if (options.useViewControls) view.pauseAnimation(); playing = false; clock?.pause(); audio?.pause(); drawable?.setPlaybackActive(false); hostActive = false
         Choreographer.getInstance().removeFrameCallback(this); view.removeCallbacks(visibilityCheck) }
     fun resume() { if (!closed && !options.staticImage) { if (options.useViewControls) view.resumeAnimation(); playing = true; clock?.pause(); schedule() } }
     fun seekToProgress(progress: Float) {

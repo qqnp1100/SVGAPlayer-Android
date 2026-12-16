@@ -35,6 +35,7 @@ class SVGADrawable(val videoItem: SVGAVideoEntity, val dynamicItem: SVGADynamicE
 
     private val drawer = SVGACanvasDrawer(videoItem, dynamicItem)
     @Volatile private var released = false
+    private var staticFrame = false
     private var externalClock = false
     private var presentationTimeNanos = 0L
     private val frameScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -43,6 +44,11 @@ class SVGADrawable(val videoItem: SVGAVideoEntity, val dynamicItem: SVGADynamicE
 
     /** The modern adapter owns scheduling; scrolling text uses the same presentation timeline. */
     fun advanceExternalClock(frame: Int, timeNanos: Long) {
+        if (staticFrame) {
+            staticFrame = false
+            drawer.discardStaticFrame()
+            drawer.pauseTextScrolling()
+        }
         externalClock = true
         textScrollTicker.stop()
         val changed = currentFrame != frame
@@ -52,11 +58,13 @@ class SVGADrawable(val videoItem: SVGAVideoEntity, val dynamicItem: SVGADynamicE
         if (changed || drawer.hasActiveScrollingText) invalidateSelf()
     }
 
-    /** Show the first frame without a playback or scrolling-text clock. */
+    /** Hold the first video frame and schedule eligible scrolling text independently. */
     fun showStaticFrame() {
-        advanceExternalClock(0, 0L)
+        staticFrame = true
+        externalClock = false
+        updateCurrentFrame(0, false)
         cleared = false
-        setPlaybackActive(false)
+        setTextScrollEnabled(true)
         invalidateSelf()
     }
 
@@ -98,6 +106,8 @@ class SVGADrawable(val videoItem: SVGAVideoEntity, val dynamicItem: SVGADynamicE
         schedule = { runnable, deadline -> scheduleSelf(runnable, deadline) },
         unschedule = { runnable -> unscheduleSelf(runnable) },
         invalidate = { invalidateSelf() },
+        // A clipped static view has no video frames to drive it. Wait until it draws again.
+        waitForDraw = { staticFrame },
     )
 
     fun updateCurrentFrame(frame: Int, invalidate: Boolean = true) {
@@ -128,6 +138,10 @@ class SVGADrawable(val videoItem: SVGAVideoEntity, val dynamicItem: SVGADynamicE
             return
         }
         val frame = currentFrame
+        if (staticFrame && drawnFrame == 0 && isFrameReady(0)) {
+            drawStaticTextFrame(canvas)
+            return
+        }
         if (!isFrameReady(frame) && callback is android.view.View) {
             // Covers a View drawing during initial preparation or direct Drawable frame updates.
             if (pendingFrame?.isActive != true) pendingFrame = frameScope.launch {
@@ -147,16 +161,24 @@ class SVGADrawable(val videoItem: SVGAVideoEntity, val dynamicItem: SVGADynamicE
         val images = videoItem.deferredImages
         images?.beginDraw(displayFrame)
         try {
-            if (externalClock) drawer.renderFrame(canvas, displayFrame, scaleType, canvas.width, canvas.height, presentationTimeNanos)
-            else {
-                drawer.drawFrame(canvas, displayFrame, scaleType)
-                textScrollTicker.onDraw(drawer.hasActiveScrollingText)
+            when {
+                staticFrame -> drawStaticTextFrame(canvas)
+                externalClock -> drawer.renderFrame(canvas, displayFrame, scaleType, canvas.width, canvas.height, presentationTimeNanos)
+                else -> {
+                    drawer.drawFrame(canvas, displayFrame, scaleType)
+                    textScrollTicker.onDraw(drawer.hasActiveScrollingText)
+                }
             }
             drawnFrame = displayFrame
             images?.afterDraw(displayFrame, canvas, callback as? android.view.View)
         } finally {
             images?.endDraw(displayFrame)
         }
+    }
+
+    private fun drawStaticTextFrame(canvas: Canvas) {
+        drawer.drawStaticFrame(canvas, scaleType, System.nanoTime())
+        textScrollTicker.onDraw(drawer.hasActiveScrollingText)
     }
 
     internal fun setTextScrollEnabled(enabled: Boolean) {
@@ -170,6 +192,7 @@ class SVGADrawable(val videoItem: SVGAVideoEntity, val dynamicItem: SVGADynamicE
 
     /** Used by external clocks to stop scrolling work while paused or off screen. */
     fun setPlaybackActive(active: Boolean) {
+        if (staticFrame) return
         if (externalClock) { if (!active) drawer.pauseTextScrolling() }
         else setTextScrollEnabled(active)
     }

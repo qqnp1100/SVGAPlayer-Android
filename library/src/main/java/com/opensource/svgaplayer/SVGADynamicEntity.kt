@@ -41,6 +41,7 @@ class SVGADynamicEntity {
     internal var dynamicTextPaint: HashMap<String, TextPaint> = hashMapOf()
 
     internal var dynamicStaticLayoutText: HashMap<String, StaticLayout> = hashMapOf()
+    internal val dynamicStaticLayoutScrollText = HashMap<String, CharSequence>()
 
     internal var dynamicBoringLayoutText: HashMap<String, BoringLayout> = hashMapOf()
 
@@ -60,6 +61,12 @@ class SVGADynamicEntity {
 
     @Deprecated("Deprecated since 3.0.0. Set scrollSpacing in SvgaBindings.Builder.text or spacing in textScroll.")
     var srcollTextSpace = 10f
+        set(value) {
+            if (field != value) {
+                field = value
+                isTextDirty = true
+            }
+        }
     @Volatile
     private var isClean = false
     @Volatile
@@ -273,7 +280,7 @@ class SVGADynamicEntity {
      */
     @Deprecated("Deprecated since 3.0.0. Set scrollPixelsPerSecond in SvgaBindings.Builder.text or use textScroll.")
     fun setDynamicTextScrollSpeed(forKey: String, speed: Float) {
-        this.dynamicScrollTextSpeed.put(forKey, speed)
+        if (dynamicScrollTextSpeed.put(forKey, speed) != speed) isTextDirty = true
     }
 
     @Deprecated("Deprecated since 3.0.0. Use SvgaBindings.Builder.text(key, value, paint).")
@@ -287,6 +294,13 @@ class SVGADynamicEntity {
     fun setDynamicText(layoutText: StaticLayout, forKey: String) {
         this.isTextDirty = true
         this.dynamicStaticLayoutText.put(forKey, layoutText)
+        this.dynamicStaticLayoutScrollText.remove(forKey)
+    }
+
+    /** Supplies the original text for scrolling when the layout already contains an ellipsis. */
+    fun setDynamicText(layoutText: StaticLayout, forKey: String, scrollText: CharSequence) {
+        setDynamicText(layoutText, forKey)
+        dynamicStaticLayoutScrollText[forKey] = scrollText
     }
 
     @Deprecated("Deprecated since 3.0.0. Use SvgaBindings.Builder.text with text and paint, or a StaticLayout.")
@@ -354,6 +368,7 @@ class SVGADynamicEntity {
         this.dynamicScrollTextSpeed.clear()
         this.dynamicTextPaint.clear()
         this.dynamicStaticLayoutText.clear()
+        this.dynamicStaticLayoutScrollText.clear()
         this.dynamicBoringLayoutText.clear()
         this.dynamicDrawer.clear()
         this.dynamicIClickArea.clear()

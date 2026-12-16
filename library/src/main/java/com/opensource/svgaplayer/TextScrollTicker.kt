@@ -8,6 +8,7 @@ internal class TextScrollTicker(
     private val schedule: (Runnable, Long) -> Unit,
     private val unschedule: (Runnable) -> Unit,
     private val invalidate: () -> Unit,
+    private val waitForDraw: () -> Boolean = { false },
 ) {
     private var enabled = false
     private var hostActive = true
@@ -18,7 +19,7 @@ internal class TextScrollTicker(
         scheduled = false
         if (!canRun()) return@Runnable
         invalidate()
-        scheduleNext()
+        if (!waitForDraw()) scheduleNext()
     }
 
     fun setEnabled(enabled: Boolean) {

@@ -473,12 +473,16 @@ detach、clearSvga()/cancel() 均立即释放，不保留离屏会话；重新 a
 ```kotlin
 svgaView.loadSvga(url) {
     staticImage = true
-    bindings = svgaBindings { text("name", "小明") }
+    bindings = svgaBindings {
+        text("name", "超出图层宽度时滚动显示的名字", scrollPixelsPerSecond = 30f)
+    }
     onReady = { /* 首帧已准备并展示 */ }
 }
 ```
 
-staticImage 默认 false。为 true 时固定显示文件第 0 帧，优先于 autoPlay、startFrame、endFrame 和 reverse；不创建播放时钟、不准备音频、不启动逐帧或滚动文字动画，handle.resume()/replay()/seekToProgress() 不改变首帧。动态填充更新仍显示第 0 帧。此配置不会减少 SVGA 基础资源的解析量，可照常复用已解码缓存。
+`staticImage` 默认为 `false`。设置为 `true` 时，View 固定显示第 0 帧。素材的播放时钟和音频保持关闭。配置了正滚动速度且宽度超出图层的文字会独立滚动，其余图层复用首帧绘制缓存。更新填充也会在第 0 帧生效。
+
+传入自己的 `StaticLayout` 时，可以使用 `text(key, layout, scrollPixelsPerSecond = 30f)`。如果布局已经省略了部分文字，通过 `scrollText` 同时传入原始内容，即可在滚动时展示全文。
 
 与 autoPlay = false 不同，后者只是初始暂停，仍可 resume。需要从静态切回动画时，再次 loadSvga 并设置 staticImage = false，会创建正常播放会话。相同静态请求重复绑定继续复用画面；detach 仍立即释放。
 

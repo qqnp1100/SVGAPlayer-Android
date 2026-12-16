@@ -3,9 +3,18 @@ package com.opensource.svgaplayer.glide5
 import android.content.ContextWrapper
 import android.app.Activity
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RenderNode
+import android.graphics.drawable.Drawable
+import android.os.Build
 import android.os.Looper
+import android.text.StaticLayout
+import android.text.TextPaint
+import android.text.TextUtils
 import android.widget.FrameLayout
+import android.widget.ImageView
 import com.bumptech.glide.Glide
 import com.bumptech.glide.load.DataSource
 import com.bumptech.glide.load.engine.GlideException
@@ -278,6 +287,89 @@ class SvgaGlideLoaderTest {
             first.resume()
             assertNull(view.drawable)
         } finally { activity.pause().stop().destroy() }
+    }
+
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(sdk = [28, 30])
+    @Suppress("DEPRECATION")
+    @Test fun staticLayoutScrollsOnTheFirstFrameWithoutRebuildingOtherLayers() {
+        val file = temporary.newFile("scroll.svga")
+        ZipOutputStream(file.outputStream()).use { zip ->
+            fun sprite(key: String, width: Int = 80, x: Int = 0, matte: String = "") =
+                """{"imageKey":"$key","matteKey":"$matte","frames":[{
+                    "alpha":1,"layout":{"width":$width,"height":32},"transform":{"a":1,"d":1,"tx":$x}
+                }]}"""
+            val sprites = listOf(sprite("background"), sprite("mask.matte"), sprite("label", matte = "mask.matte"),
+                sprite("cover", width = 16, x = 55))
+            zip.putNextEntry(ZipEntry("movie.spec"))
+            zip.write("""{"movie":{"viewBox":{"width":80,"height":32},"fps":20,"frames":1},
+                "images":{},"sprites":[${sprites.joinToString()}]}""".toByteArray())
+            zip.closeEntry()
+        }
+        val resource = runTask { loader.load(SvgaRequest(SvgaSource.LocalFile(file))) }
+        fun bitmap(width: Int, color: Int) = Bitmap.createBitmap(width, 32, Bitmap.Config.ARGB_8888).apply { eraseColor(color) }
+        val mask = bitmap(80, Color.TRANSPARENT).also {
+            Canvas(it).drawRect(0f, 0f, 64f, 32f, Paint().apply { color = Color.WHITE })
+        }
+        val source = "Long text with several different letters"
+        fun layout(text: String) = StaticLayout.Builder.obtain(text, 0, text.length,
+            TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 22f; color = Color.WHITE }, 80)
+            .setMaxLines(1).setEllipsize(TextUtils.TruncateAt.END).build()
+        val dynamic = runTask {
+            svgaBindings {
+                image("background", bitmap(80, Color.BLUE))
+                image("cover", bitmap(16, Color.RED))
+                image("mask", mask)
+                image("label", bitmap(80, Color.TRANSPARENT))
+                text("label", layout(source), scrollPixelsPerSecond = 280f, scrollText = source)
+            }.prepare(loader.imageLoader, context, SvgaCachePolicy.NONE, resource)
+        }
+        var staticDraws = 0
+        dynamic.setDynamicDrawer({ _, _ -> staticDraws++; true }, "background")
+        val drawable = SVGADrawable(resource.newVideoEntity(), dynamic).apply { scaleType = ImageView.ScaleType.FIT_XY }
+        var tick: Runnable? = null
+        drawable.callback = object : Drawable.Callback {
+            override fun invalidateDrawable(who: Drawable) = Unit
+            override fun scheduleDrawable(who: Drawable, what: Runnable, `when`: Long) { tick = what }
+            override fun unscheduleDrawable(who: Drawable, what: Runnable) { if (tick === what) tick = null }
+        }
+        try {
+            drawable.showStaticFrame()
+            fun render() = bitmap(80, Color.TRANSPARENT).also { drawable.draw(Canvas(it)) }
+            val first = render()
+            assertNotNull("Long text schedules a tick", tick)
+            shadowOf(Looper.getMainLooper()).idleFor(80, TimeUnit.MILLISECONDS)
+            val pendingTick = checkNotNull(tick)
+            tick = null
+            pendingTick.run()
+            assertNull("An offscreen view would stop here until drawn again", tick)
+            val second = render()
+            assertNotNull("Drawing moving text schedules another tick", tick)
+            assertFalse("The text pixels change", first.sameAs(second))
+            assertEquals("Only one recording of the background", 1, staticDraws)
+            assertEquals(0, drawable.currentFrame)
+            for (y in 0 until 32) {
+                assertEquals(Color.RED, second.getPixel(60, y))
+                assertEquals(Color.BLUE, second.getPixel(75, y))
+            }
+            if (Build.VERSION.SDK_INT >= 29) {
+                val node = RenderNode("test").apply { setPosition(0, 0, 80, 32) }
+                repeat(2) {
+                    val canvas = node.beginRecording()
+                    try {
+                        drawable.draw(canvas)
+                    } finally {
+                        node.endRecording()
+                    }
+                }
+                assertEquals("The hardware scene also records its background once", 2, staticDraws)
+            }
+            dynamic.setDynamicText(layout("Hi"), "label")
+            render()
+            assertNull("Fitting text cancels the tick", tick)
+        } finally {
+            drawable.clear()
+        }
     }
 
     @Test fun viewControlsPreservePlayingFrameWhenBindingsChange() = assertViewControlsSurviveBindingUpdate(true)
