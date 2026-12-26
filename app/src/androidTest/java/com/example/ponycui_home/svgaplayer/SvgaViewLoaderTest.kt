@@ -37,6 +37,7 @@ class SvgaViewLoaderTest {
 
     @Test fun resourceRequestReplacesPendingLoadReattachesAndClears() {
         val ready = CountDownLatch(1)
+        val sought = CountDownLatch(1)
         val reattached = CountDownLatch(1)
         val callbacks = java.util.concurrent.atomic.AtomicInteger()
         val stale = java.util.concurrent.atomic.AtomicInteger()
@@ -47,7 +48,12 @@ class SvgaViewLoaderTest {
             scenario.onActivity { activity ->
                 root = android.widget.FrameLayout(activity)
                 activity.setContentView(root)
-                view = SVGAImageView(activity)
+                view = object : SVGAImageView(activity) {
+                    override fun onDraw(canvas: android.graphics.Canvas) {
+                        super.onDraw(canvas)
+                        if ((drawable as? SVGADrawable)?.currentFrame == 5) sought.countDown()
+                    }
+                }
                 // A request issued before attach must not leak or bind after replacement.
                 view.loadSvga(SvgaSource.Asset("rose_2.0.0.svga")) {
                     useViewControls = true; restartOnAttach = true
@@ -70,6 +76,8 @@ class SvgaViewLoaderTest {
                 }
             }
             assertTrue(ready.await(15, TimeUnit.SECONDS)); assertNull(failure)
+            // The resource callback precedes completion of a progressive seek.
+            assertTrue(sought.await(5, TimeUnit.SECONDS))
             scenario.onActivity {
                 assertEquals(5, (view.drawable as SVGADrawable).currentFrame)
                 root.removeView(view)

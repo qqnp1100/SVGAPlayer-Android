@@ -180,6 +180,21 @@ Coil 动态图片默认按图层实际显示区域请求解码尺寸：合并同
 
 View API 在主线程调用。不同请求替换时取消并清理会话；相同请求重复绑定会保留播放状态。detach 时立即释放；可用 `restartOnAttach` 配置重新 attach 后自动重载。暂停保留进度，不可见时停止逐帧工作，只保留低频可见性检查。新的 View 适配器用 Choreographer 驱动，滚动文字和音频随同一会话推进。
 
+### 按素材帧率刷新
+
+Coil、Glide 的 `loadSvga` 和 Compose 的 `SvgaView` 默认启用 `matchSourceFrameRate`。播放器根据素材 FPS、倍速和当前进度预约下一次显示刷新。实际帧号仍由播放时间决定，主线程繁忙时按时间追帧。配置了正滚动速度的文字保留屏幕刷新节奏，静态首帧继续使用独立的文字时钟。
+
+```kotlin
+// 按加载实例关闭，恢复每次屏幕刷新都推进播放时钟
+svgaView.loadSvga(giftUrl) { matchSourceFrameRate = false }
+SvgaView(source = giftUrl, matchSourceFrameRate = false)
+
+// 手动绑定已加载的资源时同样可以关闭
+val entity = resource.newVideoEntity(matchSourceFrameRate = false)
+```
+
+开关只影响展示，不改变解码和缓存。View 再次加载时切换开关会替换播放会话。`useViewControls = true` 的资源也遵循该选项，开启时会跳过同一素材帧的重复 `onStep`，开始、恢复、跳转、循环和结束仍会处理。需要原先逐次回调频率时可关闭。旧 Parser 产生的实体继续由原播放链路驱动。
+
 ## 原生 Compose
 
 ```kotlin

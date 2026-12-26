@@ -15,6 +15,10 @@ import android.text.TextPaint
 import android.text.TextUtils
 import android.widget.FrameLayout
 import android.widget.ImageView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.setViewTreeLifecycleOwner
 import com.bumptech.glide.Glide
 import com.bumptech.glide.load.DataSource
 import com.bumptech.glide.load.engine.GlideException
@@ -25,6 +29,7 @@ import com.opensource.svgaplayer.SVGADynamicEntity
 import com.opensource.svgaplayer.SVGADrawable
 import com.opensource.svgaplayer.SVGAImageView
 import com.opensource.svgaplayer.SvgaDecodeOptions
+import com.opensource.svgaplayer.SvgaHiddenBehavior
 import com.opensource.svgaplayer.loader.*
 import kotlinx.coroutines.*
 import okhttp3.mockwebserver.MockResponse
@@ -44,6 +49,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
+import org.robolectric.shadows.ShadowChoreographer
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -262,6 +268,55 @@ class SvgaGlideLoaderTest {
         assertFalse(borrowed.isRecycled)
     }
 
+    @Test fun stopObservesLifecycleChangesBetweenSlowFramesUntilExplicitResume() {
+        val file = temporary.newFile("stop.svga").apply { writeBytes(data) }
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().visible()
+        val owner = object : LifecycleOwner {
+            override val lifecycle = LifecycleRegistry(this)
+        }
+        try {
+            owner.lifecycle.currentState = Lifecycle.State.STARTED
+            val view = SVGAImageView(activity.get())
+            view.setViewTreeLifecycleOwner(owner)
+            activity.get().setContentView(view)
+            view.layout(0, 0, 192, 192)
+            val ready = CompletableDeferred<Unit>()
+            var finished = 0
+            val handle = view.loadSvga(file) {
+                loader = this@SvgaGlideLoaderTest.loader
+                hiddenBehavior = SvgaHiddenBehavior.STOP
+                speed = .25f
+                iterations = 1
+                autoPlay = false
+                onReady = { ready.complete(Unit) }
+                onError = { ready.completeExceptionally(it) }
+                onFinished = { finished++ }
+            }
+            await(scope.async { ready.await() })
+            val main = shadowOf(Looper.getMainLooper())
+            val observers = owner.lifecycle.observerCount
+            // Otherwise Robolectric advances time automatically on each posted vsync.
+            ShadowChoreographer.setPaused(true)
+            handle.resume()
+            assertEquals(observers + 1, owner.lifecycle.observerCount)
+            main.idleFor(50, TimeUnit.MILLISECONDS)
+            assertEquals(0, finished)
+            owner.lifecycle.currentState = Lifecycle.State.CREATED
+            assertEquals(observers, owner.lifecycle.observerCount)
+            owner.lifecycle.currentState = Lifecycle.State.STARTED
+            repeat(40) { main.idleFor(20, TimeUnit.MILLISECONDS) }
+            assertEquals(0, finished)
+            handle.resume()
+            repeat(40) { main.idleFor(20, TimeUnit.MILLISECONDS) }
+            assertEquals(1, finished)
+            assertEquals(observers, owner.lifecycle.observerCount)
+            handle.close()
+        } finally {
+            ShadowChoreographer.setPaused(false)
+            activity.pause().stop().destroy()
+        }
+    }
+
     @Test fun viewLoadsStaticFrameReusesMatchingRequestAndReleasesOnDetach() {
         val file = temporary.newFile("gift.svga").apply { writeBytes(data) }
         val ready = CompletableDeferred<Unit>()
@@ -328,11 +383,12 @@ class SvgaGlideLoaderTest {
         dynamic.setDynamicDrawer({ _, _ -> staticDraws++; true }, "background")
         val drawable = SVGADrawable(resource.newVideoEntity(), dynamic).apply { scaleType = ImageView.ScaleType.FIT_XY }
         var tick: Runnable? = null
-        drawable.callback = object : Drawable.Callback {
+        val callback = object : Drawable.Callback {
             override fun invalidateDrawable(who: Drawable) = Unit
             override fun scheduleDrawable(who: Drawable, what: Runnable, `when`: Long) { tick = what }
             override fun unscheduleDrawable(who: Drawable, what: Runnable) { if (tick === what) tick = null }
         }
+        drawable.callback = callback
         try {
             drawable.showStaticFrame()
             fun render() = bitmap(80, Color.TRANSPARENT).also { drawable.draw(Canvas(it)) }
@@ -369,6 +425,8 @@ class SvgaGlideLoaderTest {
             assertNull("Fitting text cancels the tick", tick)
         } finally {
             drawable.clear()
+            // Drawable holds its host weakly. Keep this test host alive through the last draw.
+            java.lang.ref.Reference.reachabilityFence(callback)
         }
     }
 
@@ -443,6 +501,9 @@ class SvgaGlideLoaderTest {
             await(scope.async { ready.await() })
             val original = view.drawable as SVGADrawable
             val owned = original.dynamicItem.getDynamicImage("avatar")!!
+            // Hold the frame fixed while idle() dispatches the asynchronous text replacement.
+            // Auto-advancing vsync can otherwise run an infinite animation inside idle().
+            ShadowChoreographer.setPaused(true)
             // Manual View controls can change playback independently of the handle's autoplay option.
             view.stepToFrame(1, shouldPlay)
             handle.updateBindings(svgaBindings { text("name", "updated") })
@@ -457,7 +518,10 @@ class SvgaGlideLoaderTest {
             assertEquals(shouldPlay, view.isAnimating)
             assertTrue(owned.isRecycled)
             view.clearSvga()
-        } finally { activity.pause().stop().destroy() }
+        } finally {
+            ShadowChoreographer.setPaused(false)
+            activity.pause().stop().destroy()
+        }
     }
 
     @Test fun replacingViewRequestCancelsPendingBindingsAndClearsOwnedPixels() {

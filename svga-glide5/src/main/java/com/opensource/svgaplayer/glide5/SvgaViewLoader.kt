@@ -41,6 +41,8 @@ class SvgaViewOptions {
     /** Display frame zero only, without preparing audio or starting a playback clock. */
     var staticImage = false
     var speed = 1f
+    /** Request frames at the effective source rate. Scrolling text still runs at display cadence. */
+    var matchSourceFrameRate = true
     var startFrame = 0
     var endFrame: Int? = null
     var reverse = false
@@ -78,6 +80,7 @@ class SvgaViewHandle internal constructor(view: SVGAImageView, private var sourc
     private var closed = false
     private var version = 0
     private val visibleRect = android.graphics.Rect()
+    private val scheduler = SvgaFrameScheduler(this)
     private val visibilityCheck = Runnable { schedule() }
     private var hostActive = false
     private var failed = false
@@ -143,11 +146,11 @@ class SvgaViewHandle internal constructor(view: SVGAImageView, private var sourc
                             view.width, view.height, view.scaleType)
                         pendingDynamic = dynamic
                         ensureActive()
-                        view.setVideoItem(loaded.newVideoEntity(), dynamic)
+                        view.setVideoItem(loaded.newVideoEntity(options.matchSourceFrameRate), dynamic)
                         pendingDynamic = null
                         if (playing) view.startAnimation()
                     } else {
-                        val entity = loaded.newVideoEntity()
+                        val entity = loaded.newVideoEntity(options.matchSourceFrameRate)
                         val accepted = try { bind(entity) } catch (e: Throwable) { entity.clear(); throw e }
                         if (!accepted) entity.clear()
                     }
@@ -171,7 +174,7 @@ class SvgaViewHandle internal constructor(view: SVGAImageView, private var sourc
                         view.width, view.height, view.scaleType)
                     pendingDynamic = dynamic
                     ensureActive()
-                    val candidate = SVGADrawable(loaded.newVideoEntity(), dynamic)
+                    val candidate = SVGADrawable(loaded.newVideoEntity(options.matchSourceFrameRate), dynamic)
                     pendingDrawable = candidate
                     pendingDynamic = null // The drawable now owns the dynamic entity.
                     candidate.scaleType = view.scaleType
@@ -207,10 +210,14 @@ class SvgaViewHandle internal constructor(view: SVGAImageView, private var sourc
             }
         }
     }
-    private fun schedule() { if (!closed && !options.staticImage && view.isAttachedToWindow) {
-        Choreographer.getInstance().removeFrameCallback(this)
-        Choreographer.getInstance().postFrameCallback(this)
-    } }
+    private fun schedule(next: SvgaPlayback? = null) {
+        if (closed || !playing || options.staticImage || options.useViewControls || !view.isAttachedToWindow) return
+        if (next == null) {
+            view.removeCallbacks(visibilityCheck)
+            val stopOnHide = options.hiddenBehavior == SvgaHiddenBehavior.STOP && clock != null
+            scheduler.restart(view, if (stopOnHide) ::pause else null)
+        } else scheduler.next(next, options.speed, options.matchSourceFrameRate, drawable)
+    }
     private fun isHostActive() = view.isAttachedToWindow && view.isShown && view.getGlobalVisibleRect(visibleRect) &&
         (view.findViewTreeLifecycleOwner()?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED) != false)
     override fun doFrame(frameTimeNanos: Long) {
@@ -218,12 +225,15 @@ class SvgaViewHandle internal constructor(view: SVGAImageView, private var sourc
         val clock = clock ?: return
         val visible = isHostActive()
         if (playing && visible) {
-            if (!hostActive) { hostActive = true; drawable?.setPlaybackActive(true) }
-            if (frameJob?.isActive == true) { clock.pause(); audio?.pause(); schedule(); return }
+            val activating = !hostActive
+            if (activating) { hostActive = true; drawable?.setPlaybackActive(true) }
+            if (frameJob?.isActive == true) { clock.pause(); audio?.pause(); return }
             pendingCompletion = clock.tick(frameTimeNanos, options.iterations, options.speed) || pendingCompletion
             val frame = clock.frame
             val presentation = drawable
-            if (presentation != null && !presentation.isFrameReady(frame)) {
+            if (options.matchSourceFrameRate && !activating && !clock.presentationChanged && !pendingCompletion) {
+                presentation?.advanceScrollingText(clock.positionNanos)
+            } else if (presentation != null && !presentation.isFrameReady(frame)) {
                 clock.pause(); audio?.pause()
                 prepareFrame(presentation, frame) {
                     if (playing && this.clock === clock && clock.frame == frame && isHostActive()) {
@@ -231,6 +241,7 @@ class SvgaViewHandle internal constructor(view: SVGAImageView, private var sourc
                         presentFrame(clock)
                     }
                 }
+                return // The decode completion owns the next callback.
             } else presentFrame(clock)
         } else {
             if (!playing || options.hiddenBehavior != SvgaHiddenBehavior.CONTINUE_TIMELINE) clock.pause()
@@ -238,11 +249,11 @@ class SvgaViewHandle internal constructor(view: SVGAImageView, private var sourc
             audio?.pause(); if (hostActive) { hostActive = false; drawable?.setPlaybackActive(false) }
         }
         if (playing) {
-            if (visible) schedule() else view.postDelayed(visibilityCheck, 200)
+            if (visible) schedule(clock) else view.postDelayed(visibilityCheck, 200)
         }
     }
     fun pause() { if (closed || options.staticImage) return; if (options.useViewControls) view.pauseAnimation(); playing = false; clock?.pause(); audio?.pause(); drawable?.setPlaybackActive(false); hostActive = false
-        Choreographer.getInstance().removeFrameCallback(this); view.removeCallbacks(visibilityCheck) }
+        scheduler.cancel(); view.removeCallbacks(visibilityCheck) }
     fun resume() { if (!closed && !options.staticImage) { if (options.useViewControls) view.resumeAnimation(); playing = true; clock?.pause(); schedule() } }
     fun seekToProgress(progress: Float) {
         if (closed || options.staticImage) return
@@ -253,14 +264,14 @@ class SvgaViewHandle internal constructor(view: SVGAImageView, private var sourc
         val playback = clock ?: return
         val presentation = drawable ?: return
         val frame = playback.frame
-        if (presentation.isFrameReady(frame)) presentation.updateCurrentFrame(frame)
-        else prepareFrame(presentation, frame) {
+        if (presentation.isFrameReady(frame)) {
+            presentation.updateCurrentFrame(frame)
+            schedule()
+        } else prepareFrame(presentation, frame) {
             if (clock === playback && playback.frame == frame) presentation.updateCurrentFrame(frame)
         }
     }
     private fun presentFrame(clock: SvgaPlayback) {
-        // Decode completion can arrive after the host was hidden or stopped.
-        if (!isHostActive()) { schedule(); return }
         drawable?.advanceExternalClock(clock.frame, clock.positionNanos)
         audio?.advance(clock.frame, clock.completedIterations, options.speed, options.reverse)
         if (pendingCompletion) { pendingCompletion = false; pause(); options.onFinished() }
@@ -272,6 +283,8 @@ class SvgaViewHandle internal constructor(view: SVGAImageView, private var sourc
                 presentation.awaitFrame(frame)
                 ensureActive()
                 if (!closed && drawable === presentation) onPrepared()
+                // Also recheck visibility if the host changed while decoding.
+                schedule()
             } catch (e: CancellationException) { throw e }
             catch (e: Throwable) {
                 failed = true; ready = false; pause(); clearPresentation(); options.onError(e)
@@ -294,7 +307,7 @@ class SvgaViewHandle internal constructor(view: SVGAImageView, private var sourc
                 val resource = resource ?: return@launch
                 val useViewControls = options.useViewControls && !options.staticImage
                 val old = if (useViewControls) view.drawable as? SVGADrawable else drawable
-                val replacement = SVGADrawable(resource.newVideoEntity(), prepared)
+                val replacement = SVGADrawable(resource.newVideoEntity(options.matchSourceFrameRate), prepared)
                 replacement.scaleType = view.scaleType
                 clock?.let { replacement.configureFramePrefetch(it.startFrame, it.endFrame, it.reverse) }
                 replacement.advanceExternalClock(clock?.frame ?: old?.currentFrame ?: 0, clock?.positionNanos ?: 0)
@@ -315,6 +328,7 @@ class SvgaViewHandle internal constructor(view: SVGAImageView, private var sourc
                 }
                 prepared = null
                 clock?.let { drawable?.updateCurrentFrame(it.frame) }
+                schedule()
                 old?.clear()
             } catch (e: CancellationException) { throw e }
             catch (e: Throwable) { options.onError(e) }
@@ -334,6 +348,7 @@ class SvgaViewHandle internal constructor(view: SVGAImageView, private var sourc
             options.cachePolicy != next.cachePolicy || options.memoryCache != next.memoryCache || options.weakMemoryCache != next.weakMemoryCache ||
             options.bitmapConfig != next.bitmapConfig || options.skipInvisibleImages != next.skipInvisibleImages || options.inBitmap != next.inBitmap ||
             options.progressive != next.progressive || options.renderScale != next.renderScale ||
+            options.matchSourceFrameRate != next.matchSourceFrameRate ||
             options.iterations != next.iterations || options.autoPlay != next.autoPlay || options.staticImage != next.staticImage || options.speed != next.speed ||
             options.startFrame != next.startFrame || options.endFrame != next.endFrame || options.reverse != next.reverse ||
             options.hiddenBehavior != next.hiddenBehavior ||
@@ -362,7 +377,7 @@ class SvgaViewHandle internal constructor(view: SVGAImageView, private var sourc
         loadStarted = false
         ready = false
         ++version
-        scope.cancel(); Choreographer.getInstance().removeFrameCallback(this)
+        scope.cancel(); scheduler.cancel()
         view.removeCallbacks(visibilityCheck)
         updateJob = null
         frameJob = null

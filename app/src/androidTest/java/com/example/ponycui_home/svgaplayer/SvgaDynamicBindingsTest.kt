@@ -53,6 +53,7 @@ class SvgaDynamicBindingsTest {
 
     @Test fun coilImagesAndTextSupportViewPlaybackAndReattachment() {
         val ready = CountDownLatch(1)
+        val sought = CountDownLatch(1)
         val reattached = CountDownLatch(1)
         val finished = CountDownLatch(1)
         var failure: Throwable? = null
@@ -63,7 +64,12 @@ class SvgaDynamicBindingsTest {
         ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
                 root = FrameLayout(activity)
-                view = SVGAImageView(activity).apply { loops = 1 }
+                view = object : SVGAImageView(activity) {
+                    override fun onDraw(canvas: android.graphics.Canvas) {
+                        super.onDraw(canvas)
+                        if ((drawable as? SVGADrawable)?.currentFrame == 7) sought.countDown()
+                    }
+                }.apply { loops = 1 }
                 root.addView(view, FrameLayout.LayoutParams(192, 192))
                 activity.setContentView(root)
                 val png = java.io.File(activity.cacheDir, "dynamic-binding-test.png")
@@ -115,6 +121,9 @@ class SvgaDynamicBindingsTest {
             scenario.onActivity {
                 assertNotSame(firstDynamic, (view.drawable as SVGADrawable).dynamicItem)
                 view.stepToFrame(7, false)
+            }
+            assertTrue(sought.await(5, TimeUnit.SECONDS))
+            scenario.onActivity {
                 assertEquals(7, (view.drawable as SVGADrawable).currentFrame)
                 view.clearSvga()
             }

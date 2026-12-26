@@ -107,10 +107,14 @@ internal class SvgaLegacyViewSession(
             }
         }
     }
-    private fun schedule() {
+    private val matchSourceFrameRate = drawable.videoItem.matchSourceFrameRate
+    private val scheduler = SvgaFrameScheduler(this)
+    private fun schedule(next: SvgaPlayback? = null) {
         if (!closed && playing) {
-            Choreographer.getInstance().removeFrameCallback(this)
-            Choreographer.getInstance().postFrameCallback(this)
+            if (next == null) {
+                view.removeCallbacks(checkVisible)
+                scheduler.restart(view)
+            } else scheduler.next(next, 1f, matchSourceFrameRate, drawable)
         }
     }
     private fun isHostActive() = view.isAttachedToWindow &&
@@ -129,14 +133,19 @@ internal class SvgaLegacyViewSession(
         val playback = clock
         val before = clock.completedIterations
         pendingCompletion = clock.tick(frameTimeNanos, view.loops.coerceAtLeast(0)) || pendingCompletion
-        if (!drawable.isFrameReady(playback.frame)) {
+        if (matchSourceFrameRate && !playback.presentationChanged && !pendingCompletion) {
+            drawable.advanceScrollingText(playback.positionNanos)
+            schedule(playback)
+        } else if (!drawable.isFrameReady(playback.frame)) {
             playback.pause(); audio?.pause()
             frameJob = scope.launch {
                 try {
                     drawable.awaitFrame(playback.frame)
                     ensureActive()
                     if (!closed && playing && clock === playback) {
-                        if (isHostActive()) playback.resumeAfterBuffering(System.nanoTime())
+                        // The host can stop or be hidden during the asynchronous decode.
+                        if (!isHostActive()) { schedule(); return@launch }
+                        playback.resumeAfterBuffering(System.nanoTime())
                         presentFrame(playback, before)
                     }
                 } catch (e: CancellationException) { throw e }
@@ -145,8 +154,6 @@ internal class SvgaLegacyViewSession(
         } else presentFrame(playback, before)
     }
     private fun presentFrame(playback: SvgaPlayback, before: Int) {
-        // Only an active host may resume audio after deferred decoding finishes.
-        if (!isHostActive()) { schedule(); return }
         drawable.advanceExternalClock(playback.frame, playback.positionNanos)
         audio?.advance(playback.frame, playback.completedIterations, reverse = reverse)
         view.callback?.onStep(playback.frame, (playback.frame + 1).toDouble() / resource.frames)
@@ -162,13 +169,13 @@ internal class SvgaLegacyViewSession(
             view.callback?.onFinished()
         } else {
             if (playback.completedIterations > before) view.callback?.onRepeat()
-            schedule()
+            if (clock === playback) schedule(playback)
         }
     }
     fun pause() {
         playing = false; view.isAnimating = false; clock.pause(); audio?.pause()
         drawable.setPlaybackActive(false)
-        Choreographer.getInstance().removeFrameCallback(this)
+        scheduler.cancel()
         view.removeCallbacks(checkVisible)
     }
     override fun close() {

@@ -41,6 +41,7 @@ class SVGAVideoEntity {
     private val TAG = "SVGAVideoEntity"
 
     internal var resource: SvgaResource? = null
+    internal var matchSourceFrameRate = true
 
     var antiAlias = true
     var movieItem: MovieEntity? = null

@@ -6,6 +6,7 @@ import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
 import android.text.TextUtils
+import android.util.LruCache
 import android.widget.ImageView
 import com.opensource.svgaplayer.SVGADynamicEntity
 import com.opensource.svgaplayer.SVGADynamicImage
@@ -16,19 +17,15 @@ import com.opensource.svgaplayer.entities.SVGAVideoShapeEntity
 import com.opensource.svgaplayer.entities.SvgaFrameTransform
 import com.opensource.svgaplayer.utils.log.LogUtils
 
+// Hardware Canvas capability queries can block on RenderThread during onDraw.
+internal const val MAX_HARDWARE_BITMAP_SIZE = 4096
+
 /**
  * Created by cuiminghui on 2017/3/29.
  */
 
 internal class SVGACanvasDrawer(videoItem: SVGAVideoEntity, val dynamicItem: SVGADynamicEntity) :
     SGVADrawer(videoItem) {
-
-    private data class ScrollingTextShader(
-        val bitmap: Bitmap,
-        val viewportWidth: Int,
-        val bitmapShader: BitmapShader,
-        val composedShader: ComposeShader,
-    )
 
     private data class StaticFrameKey(
         val width: Int,
@@ -40,12 +37,13 @@ internal class SVGACanvasDrawer(videoItem: SVGAVideoEntity, val dynamicItem: SVG
     companion object {
         private const val DEFAULT_MAX_TEMP_BITMAP_SIZE = 32766
         private const val MAX_TEMP_BITMAP_BYTES = 64L * 1024L * 1024L
-        private const val MAX_TEXT_BITMAP_CACHE_BYTES = 16L * 1024L * 1024L
     }
 
     private val sharedValues = ShareValues()
-    private val drawTextCache: HashMap<String, Bitmap> = hashMapOf()
-    private val scrollingTextShaders = HashMap<String, ScrollingTextShader>()
+    // A recording can outlive this cache. Eviction only drops references, including the shaders.
+    private val drawTextCache = object : LruCache<String, TextLayer>(TextLayer.CACHE_BYTES) {
+        override fun sizeOf(key: String, value: TextLayer) = value.cacheBytes
+    }
     private val scrollTimeline = TextScrollTimeline()
     private val frameChangeGate = FrameChangeGate()
     private val pathCache = PathCache()
@@ -68,6 +66,7 @@ internal class SVGACanvasDrawer(videoItem: SVGAVideoEntity, val dynamicItem: SVG
 
     private var viewportWidth = 0
     private var viewportHeight = 0
+    private var hardwareTarget = false
 
     // Bitmap layers can draw immediately after their pixels are ready. Keep preparation for
     // text caches and for bindings that can update state or invoke callbacks during drawing.
@@ -131,8 +130,10 @@ internal class SVGACanvasDrawer(videoItem: SVGAVideoEntity, val dynamicItem: SVG
         if (viewportWidth <= 0 || viewportHeight <= 0) {
             return
         }
+        // The intermediate Picture canvas does not report the acceleration of its destination.
+        hardwareTarget = canvas.isHardwareAccelerated
         val optimizeBitmapClips = SvgaRenderOptions.bitmapClipOptimizationEnabled &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && canvas.isHardwareAccelerated
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && hardwareTarget
         frameTimeNanos = timeNanos
         scaleInfo.performScaleType(width.toFloat(), height.toFloat(), videoItem.videoSize.width.toFloat(), videoItem.videoSize.height.toFloat(), scaleType)
         if (legacyAudio && frameChangeGate.shouldProcess(frameIndex)) {
@@ -257,68 +258,21 @@ internal class SVGACanvasDrawer(videoItem: SVGAVideoEntity, val dynamicItem: SVG
         return matrix
     }
 
-    private fun safeScrollTextBitmapWidth(
-        canvas: Canvas,
-        drawingBitmapHeight: Int,
-        frameMatrix: Matrix,
-        textWidth: Float
-    ): Int {
-        if (viewportWidth <= 0 || drawingBitmapHeight <= 0) {
-            return 0
+    private fun textCycleWidth(width: Int, measured: Float, speed: Float, frameMatrix: Matrix): Int {
+        if (!measured.isFinite() || !TextScrollTimeline.isActive(kotlin.math.ceil(measured).toInt(), width, speed)) {
+            return width
         }
         frameMatrix.getValues(matrixValues)
-        val requestedWidth = textWidth.toDouble() +
-            dynamicItem.srcollTextSpace.toDouble() *
-            videoItem.videoSize.width.toDouble() *
-            mappedXScale(matrixValues).toDouble() /
-            viewportWidth.toDouble()
-        if (!java.lang.Double.isFinite(requestedWidth) || requestedWidth <= 0.0) {
-            return 0
-        }
-        val requestedInt = kotlin.math.ceil(requestedWidth)
-            .coerceAtMost(Int.MAX_VALUE.toDouble())
-            .toInt()
-        return safeTempBitmapWidth(
-            requestedInt,
-            drawingBitmapHeight,
-            Bitmap.Config.ARGB_8888,
-            canvas,
-            "scroll text"
-        )
-    }
-
-    private fun createTempBitmap(
-        requestedWidth: Int,
-        requestedHeight: Int,
-        config: Bitmap.Config,
-        canvas: Canvas,
-        usage: String
-    ): Bitmap? {
-        val safeWidth = safeTempBitmapWidth(requestedWidth, requestedHeight, config, canvas, usage)
-        if (safeWidth <= 0) {
-            return null
-        }
-        return try {
-            Bitmap.createBitmap(safeWidth, requestedHeight, config)
-        } catch (error: OutOfMemoryError) {
-            LogUtils.error("SVGACanvasDrawer", error)
-            null
-        } catch (error: IllegalArgumentException) {
-            LogUtils.error("SVGACanvasDrawer", error)
-            null
-        }
+        val gap = dynamicItem.srcollTextSpace.toDouble() * videoItem.videoSize.width *
+            mappedXScale(matrixValues) / viewportWidth
+        val spacing = if (gap.isFinite() && gap > 0) gap else 0.0
+        return kotlin.math.ceil(measured.toDouble() + spacing).toInt()
     }
 
     private fun clearTextBitmapCaches() {
         discardStaticFrame()
-        this.scrollingTextShaders.clear()
-        this.scrollTimeline.clear()
-        this.drawTextCache.values.forEach { bitmap ->
-            if (!bitmap.isRecycled) {
-                bitmap.recycle()
-            }
-        }
-        this.drawTextCache.clear()
+        scrollTimeline.clear()
+        drawTextCache.evictAll()
     }
 
     @Synchronized
@@ -335,97 +289,11 @@ internal class SVGACanvasDrawer(videoItem: SVGAVideoEntity, val dynamicItem: SVG
         scrollTimeline.pause()
     }
 
-    private fun cacheTextBitmap(cacheKey: String, bitmap: Bitmap, recycleEvicted: Boolean) {
-        drawTextCache.put(cacheKey, bitmap)?.let {
-            if (it !== bitmap && !it.isRecycled) {
-                discardScrollingTextShader(it)
-                if (recycleEvicted) it.recycle()
-            }
-        }
-        trimTextBitmapCache(drawTextCache, bitmap, recycleEvicted)
-    }
-
-    private fun discardScrollingTextShader(bitmap: Bitmap) {
-        scrollingTextShaders.entries.removeAll { it.value.bitmap === bitmap }
-    }
-
-    private fun trimTextBitmapCache(cache: HashMap<String, Bitmap>, protectedBitmap: Bitmap, recycleEvicted: Boolean) {
-        var totalBytes = cache.values.sumOf { bitmapByteCount(it) }
-        if (totalBytes <= MAX_TEXT_BITMAP_CACHE_BYTES) {
-            return
-        }
-        val iterator = cache.entries.iterator()
-        while (iterator.hasNext() && totalBytes > MAX_TEXT_BITMAP_CACHE_BYTES) {
-            val entry = iterator.next()
-            if (entry.value === protectedBitmap) {
-                continue
-            }
-            totalBytes -= bitmapByteCount(entry.value)
-            if (!entry.value.isRecycled) {
-                discardScrollingTextShader(entry.value)
-                if (recycleEvicted) entry.value.recycle()
-            }
-            iterator.remove()
-        }
-    }
-
-    private fun bitmapByteCount(bitmap: Bitmap): Long {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
-            bitmap.allocationByteCount.toLong()
-        } else {
-            bitmap.byteCount.toLong()
-        }
-    }
-
     private fun mappedXScale(matrixValues: FloatArray): Float {
         val scaleX = matrixValues[Matrix.MSCALE_X].toDouble()
         val skewY = matrixValues[Matrix.MSKEW_Y].toDouble()
         val scale = Math.sqrt(scaleX * scaleX + skewY * skewY).toFloat()
         return if (java.lang.Float.isFinite(scale) && scale > 0f) scale else 1f
-    }
-
-    private fun safeTempBitmapWidth(
-        requestedWidth: Int,
-        requestedHeight: Int,
-        config: Bitmap.Config,
-        canvas: Canvas,
-        usage: String
-    ): Int {
-        if (requestedWidth <= 0 || requestedHeight <= 0) {
-            LogUtils.warn(msg = "Skip $usage bitmap, invalid size ${requestedWidth}x${requestedHeight}.")
-            return 0
-        }
-        val maxCanvasWidth = canvas.maximumBitmapWidth
-            .takeIf { it > 0 }
-            ?: DEFAULT_MAX_TEMP_BITMAP_SIZE
-        val maxCanvasHeight = canvas.maximumBitmapHeight
-            .takeIf { it > 0 }
-            ?: DEFAULT_MAX_TEMP_BITMAP_SIZE
-        if (requestedHeight > maxCanvasHeight) {
-            LogUtils.warn(msg = "Skip $usage bitmap, height $requestedHeight exceeds canvas limit $maxCanvasHeight.")
-            return 0
-        }
-        val byteLimitedWidth = (
-            MAX_TEMP_BITMAP_BYTES /
-                (requestedHeight.toLong() * bytesPerPixel(config).toLong())
-            )
-            .coerceAtLeast(1L)
-            .coerceAtMost(Int.MAX_VALUE.toLong())
-            .toInt()
-        val safeWidth = minOf(requestedWidth, maxCanvasWidth, byteLimitedWidth)
-        if (safeWidth < requestedWidth) {
-            LogUtils.warn(msg = "Clamp $usage bitmap width from $requestedWidth to $safeWidth.")
-        }
-        return safeWidth
-    }
-
-    private fun bytesPerPixel(config: Bitmap.Config): Int {
-        return when (config) {
-            Bitmap.Config.ALPHA_8 -> 1
-            Bitmap.Config.RGB_565,
-            Bitmap.Config.ARGB_4444 -> 2
-            else -> 4
-        }
     }
 
     private fun drawSprite(
@@ -578,112 +446,20 @@ internal class SVGACanvasDrawer(videoItem: SVGAVideoEntity, val dynamicItem: SVG
         recording: StaticFrameRecording?,
     ) {
         val imageKey = sprite.imageKey ?: return
-        val recycleEvicted = recording == null
-        var textBitmap: Bitmap? = null
-        val scrollSpeed = dynamicItem.dynamicScrollTextSpeed[imageKey] ?: -1f
-        dynamicItem.dynamicText[imageKey]?.let { drawingText ->
-            dynamicItem.dynamicTextPaint[imageKey]?.let { drawingTextPaint ->
-                drawTextCache[imageKey]?.let {
-                    textBitmap = it
-                } ?: kotlin.run {
-                    var bitmapWidth = drawingBitmapWidth
-                    var textDrawStart = drawingBitmapWidth / 2f
-                    val originalTextAlign = drawingTextPaint.textAlign
-                    var restoreTextAlign = false
-                    if (scrollSpeed.isFinite() && scrollSpeed > 0) {
-                        val textWidth = drawingTextPaint.measureText(drawingText)
-                        if (textWidth > drawingBitmapWidth) {
-                            bitmapWidth = safeScrollTextBitmapWidth(
-                                canvas,
-                                drawingBitmapHeight,
-                                frameMatrix,
-                                textWidth
-                            )
-                            textDrawStart = 0f
-                            drawingTextPaint.textAlign = Paint.Align.LEFT
-                            restoreTextAlign = true
-                        }
-                    }
-                    if (bitmapWidth > 0 && drawingBitmapHeight > 0) {
-                        textBitmap = createTempBitmap(
-                            bitmapWidth,
-                            drawingBitmapHeight,
-                            Bitmap.Config.ARGB_8888,
-                            canvas,
-                            "dynamic text"
-                        )?.apply {
-                            val drawRect = Rect(0, 0, width, height)
-                            val textCanvas = Canvas(this)
-                            drawingTextPaint.isAntiAlias = true
-                            val fontMetrics = drawingTextPaint.getFontMetrics();
-                            val top = fontMetrics.top
-                            val bottom = fontMetrics.bottom
-                            val baseLineY = drawRect.centerY() - top / 2 - bottom / 2
-                            textCanvas.drawText(
-                                drawingText,
-                                textDrawStart,
-                                baseLineY,
-                                drawingTextPaint
-                            );
-                            cacheTextBitmap(imageKey, this, recycleEvicted)
-                        }
-                    }
-                    if (restoreTextAlign) {
-                        drawingTextPaint.textAlign = originalTextAlign
-                    }
-                }
-            }
-        }
-
-        dynamicItem.dynamicBoringLayoutText[imageKey]?.let {
-            drawTextCache[imageKey]?.let {
-                textBitmap = it
-            } ?: kotlin.run {
-                it.paint.isAntiAlias = true
-                var bitmapWidth = drawingBitmapWidth
-                val originalTextAlign = it.paint.textAlign
-                var restoreTextAlign = false
-                if (scrollSpeed.isFinite() && scrollSpeed > 0) {
-                    val textWidth = it.paint.measureText(it.text, 0, it.text.length)
-                    if (textWidth > drawingBitmapWidth) {
-                        bitmapWidth = safeScrollTextBitmapWidth(
-                            canvas,
-                            drawingBitmapHeight,
-                            frameMatrix,
-                            textWidth
-                        )
-                        it.paint.textAlign = Paint.Align.LEFT
-                        restoreTextAlign = true
-                    }
-                }
-                if (bitmapWidth > 0 && drawingBitmapHeight > 0) {
-                    textBitmap = createTempBitmap(
-                        bitmapWidth,
-                        drawingBitmapHeight,
-                        Bitmap.Config.ARGB_8888,
-                        canvas,
-                        "boring layout text"
-                    )?.apply {
-                        val textCanvas = Canvas(this)
-                        textCanvas.translate(0f, ((drawingBitmapHeight - it.height) / 2).toFloat())
-                        it.draw(textCanvas)
-                        cacheTextBitmap(imageKey, this, recycleEvicted)
-                    }
-                }
-                if (restoreTextAlign) {
-                    it.paint.textAlign = originalTextAlign
-                }
-            }
-        }
-
-        dynamicItem.dynamicStaticLayoutText[imageKey]?.let { layout ->
-            textBitmap = drawTextCache[imageKey] ?: createStaticLayoutBitmap(
-                canvas, layout, imageKey, drawingBitmapWidth, drawingBitmapHeight, frameMatrix, scrollSpeed,
-            )?.also { cacheTextBitmap(imageKey, it, recycleEvicted) }
-        }
-        val bitmap = textBitmap ?: return
         if (drawingBitmapWidth <= 0 || drawingBitmapHeight <= 0) return
-        val scrolling = TextScrollTimeline.isActive(bitmap.width, drawingBitmapWidth, scrollSpeed)
+        if (dynamicItem.dynamicText.isEmpty() && dynamicItem.dynamicBoringLayoutText.isEmpty() &&
+            dynamicItem.dynamicStaticLayoutText.isEmpty()) return
+        val scrollSpeed = dynamicItem.dynamicScrollTextSpeed[imageKey] ?: -1f
+        val cached = drawTextCache.get(imageKey)
+        val text = if (cached != null && cached.width == drawingBitmapWidth && cached.height == drawingBitmapHeight) {
+            cached
+        } else {
+            val layer = createTextLayer(imageKey, drawingBitmapWidth, drawingBitmapHeight, frameMatrix, scrollSpeed)
+                ?: return
+            drawTextCache.put(imageKey, layer)
+            layer
+        }
+        val scrolling = text.scrolling
         val alpha = (sprite.frameEntity.alpha * 255).toInt()
         val clip = sprite.frameEntity.maskPath?.let { mask ->
             val path = if (scrolling && recording != null) Path() else sharedValues.sharedPath()
@@ -698,35 +474,64 @@ internal class SVGACanvasDrawer(videoItem: SVGAVideoEntity, val dynamicItem: SVG
             val bounds = Rect()
             area.roundOut(bounds)
             recording.addScrollingText(bounds) { target ->
-                drawTextBitmap(target, imageKey, bitmap, drawingBitmapWidth, drawingBitmapHeight,
-                    matrix, clip, alpha, scrollSpeed, scrolling = true)
+                drawTextLayer(target, imageKey, text, matrix, clip, alpha, scrollSpeed)
             }
         } else {
             hasActiveScrollingText = hasActiveScrollingText || scrolling
-            drawTextBitmap(canvas, imageKey, bitmap, drawingBitmapWidth, drawingBitmapHeight,
-                frameMatrix, clip, alpha, scrollSpeed, scrolling)
+            drawTextLayer(canvas, imageKey, text, frameMatrix, clip, alpha, scrollSpeed)
         }
     }
 
-    private fun createStaticLayoutBitmap(
-        canvas: Canvas,
-        original: StaticLayout,
+    private fun createTextLayer(
         imageKey: String,
         width: Int,
         height: Int,
         frameMatrix: Matrix,
         scrollSpeed: Float,
-    ): Bitmap? {
+    ): TextLayer? {
+        val canScroll = scrollSpeed.isFinite() && scrollSpeed > 0f
+        dynamicItem.dynamicText[imageKey]?.let { text ->
+            val original = dynamicItem.dynamicTextPaint[imageKey] ?: return null
+            val paint = TextPaint(original).apply { isAntiAlias = true }
+            val measured = if (canScroll) paint.measureText(text) else 0f
+            val cycle = textCycleWidth(width, measured, scrollSpeed, frameMatrix)
+            if (cycle > width) paint.textAlign = Paint.Align.LEFT
+            val x = if (cycle > width) 0f else width / 2f
+            val metrics = paint.fontMetrics
+            val baseline = height / 2 - metrics.top / 2 - metrics.bottom / 2
+            return TextLayer(width, height, cycle) { it.drawText(text, x, baseline, paint) }
+        }
+
+        dynamicItem.dynamicBoringLayoutText[imageKey]?.let { layout ->
+            val measured = if (canScroll) layout.getLineWidth(0) else 0f
+            val cycle = textCycleWidth(width, measured, scrollSpeed, frameMatrix)
+            // A centered or end-aligned line may start to the left of the supplied layout.
+            val x = if (cycle > width) -layout.getLineLeft(0) else 0f
+            val y = ((height - layout.height) / 2).toFloat()
+            return TextLayer(width, height, cycle) { target ->
+                target.translate(x, y)
+                val paint = layout.paint
+                val align = paint.textAlign
+                val antiAlias = paint.isAntiAlias
+                try {
+                    paint.isAntiAlias = true
+                    if (cycle > width) paint.textAlign = Paint.Align.LEFT
+                    layout.draw(target)
+                } finally {
+                    paint.textAlign = align
+                    paint.isAntiAlias = antiAlias
+                }
+            }
+        }
+
+        val original = dynamicItem.dynamicStaticLayoutText[imageKey] ?: return null
         val paint = TextPaint(original.paint).apply { isAntiAlias = true }
         val source = dynamicItem.dynamicStaticLayoutScrollText[imageKey] ?: original.text
-        val desiredWidth = if (scrollSpeed.isFinite() && scrollSpeed > 0f) Layout.getDesiredWidth(source, paint) else 0f
-        val overflow = desiredWidth.isFinite() && desiredWidth > width
-        val bitmapWidth = if (overflow) safeScrollTextBitmapWidth(canvas, height, frameMatrix, desiredWidth) else width
-        val safeWidth = safeTempBitmapWidth(bitmapWidth, height, Bitmap.Config.ARGB_8888, canvas, "static layout text")
-        if (safeWidth <= 0) return null
-        val scrolling = overflow && safeWidth > width
+        val desiredWidth = if (canScroll) Layout.getDesiredWidth(source, paint) else 0f
+        val cycle = textCycleWidth(width, desiredWidth, scrollSpeed, frameMatrix)
+        val scrolling = cycle > width
         val text = if (scrolling) source else original.text
-        val layoutWidth = if (scrolling) kotlin.math.ceil(desiredWidth).toInt().coerceAtMost(safeWidth) else safeWidth
+        val layoutWidth = if (scrolling) kotlin.math.ceil(desiredWidth).toInt() else width
         val layout = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             val builder = StaticLayout.Builder.obtain(text, 0, text.length, paint, layoutWidth)
                 .setAlignment(original.alignment)
@@ -748,24 +553,20 @@ internal class SVGACanvasDrawer(videoItem: SVGAVideoEntity, val dynamicItem: SVG
             StaticLayout(text, paint, layoutWidth, original.alignment, original.spacingMultiplier,
                 original.spacingAdd, scrolling && (original.topPadding != 0 || original.bottomPadding != 0))
         }
-        return createTempBitmap(safeWidth, height, Bitmap.Config.ARGB_8888, canvas, "static layout text")?.apply {
-            val textCanvas = Canvas(this)
-            textCanvas.translate(0f, (height - layout.height) / 2f)
-            layout.draw(textCanvas)
+        return TextLayer(width, height, cycle) { target ->
+            target.translate(0f, (height - layout.height) / 2f)
+            layout.draw(target)
         }
     }
 
-    private fun drawTextBitmap(
+    private fun drawTextLayer(
         canvas: Canvas,
         imageKey: String,
-        bitmap: Bitmap,
-        width: Int,
-        height: Int,
+        text: TextLayer,
         frameMatrix: Matrix,
         clip: Path?,
         alpha: Int,
         scrollSpeed: Float,
-        scrolling: Boolean,
     ) {
         val paint = sharedValues.sharedPaint()
         paint.isAntiAlias = videoItem.antiAlias
@@ -774,85 +575,18 @@ internal class SVGACanvasDrawer(videoItem: SVGAVideoEntity, val dynamicItem: SVG
         val saveCount = canvas.save()
         try {
             canvas.concat(frameMatrix)
-            canvas.clipRect(0f, 0f, width.toFloat(), height.toFloat())
+            canvas.clipRect(0f, 0f, text.width.toFloat(), text.height.toFloat())
             if (clip != null) canvas.clipPath(clip)
-            if (scrolling) {
-                drawScrollingTextBitmap(canvas, imageKey, bitmap, width, height, frameMatrix, paint, scrollSpeed)
-            } else {
-                canvas.drawBitmap(bitmap, 0f, 0f, paint)
-            }
+            val offset = if (text.scrolling) {
+                frameMatrix.getValues(matrixValues)
+                val pixelsPerSecond = scrollSpeed * videoItem.videoSize.width.toFloat() *
+                    mappedXScale(matrixValues) / viewportWidth
+                scrollTimeline.offsetFor(imageKey, text.cycleWidth.toFloat(), pixelsPerSecond, frameTimeNanos)
+            } else 0f
+            text.draw(canvas, offset, paint)
         } finally {
             canvas.restoreToCount(saveCount)
         }
-    }
-
-    private fun drawScrollingTextBitmap(
-        canvas: Canvas,
-        imageKey: String,
-        textBitmap: Bitmap,
-        drawingBitmapWidth: Int,
-        drawingBitmapHeight: Int,
-        frameMatrix: Matrix,
-        paint: Paint,
-        configuredSpeed: Float,
-    ) {
-        frameMatrix.getValues(matrixValues)
-        val pixelsPerSecond = configuredSpeed *
-            videoItem.videoSize.width.toFloat() *
-            mappedXScale(matrixValues) /
-            viewportWidth.toFloat()
-        val offset = scrollTimeline.offsetFor(
-            imageKey,
-            textBitmap.width.toFloat(),
-            pixelsPerSecond,
-            frameTimeNanos,
-        )
-        val shader = scrollingTextShader(imageKey, textBitmap, drawingBitmapWidth)
-        val shaderMatrix = sharedValues.sharedMatrix3()
-        shaderMatrix.setTranslate(-offset, 0f)
-        shader.bitmapShader.setLocalMatrix(shaderMatrix)
-        paint.shader = shader.composedShader
-        canvas.drawRect(
-            0f,
-            0f,
-            drawingBitmapWidth.toFloat(),
-            drawingBitmapHeight.toFloat(),
-            paint,
-        )
-        paint.shader = null
-    }
-
-    private fun scrollingTextShader(
-        imageKey: String,
-        textBitmap: Bitmap,
-        drawingBitmapWidth: Int,
-    ): ScrollingTextShader {
-        scrollingTextShaders[imageKey]?.let {
-            if (it.bitmap === textBitmap && it.viewportWidth == drawingBitmapWidth) {
-                return it
-            }
-        }
-        val bitmapShader = BitmapShader(
-            textBitmap,
-            Shader.TileMode.REPEAT,
-            Shader.TileMode.CLAMP,
-        )
-        val fadeRatio = (24f / drawingBitmapWidth.toFloat()).coerceIn(0.08f, 0.18f)
-        val fadeShader = LinearGradient(
-            0f,
-            0f,
-            drawingBitmapWidth.toFloat(),
-            0f,
-            intArrayOf(Color.TRANSPARENT, Color.BLACK, Color.BLACK, Color.TRANSPARENT),
-            floatArrayOf(0f, fadeRatio, 1f - fadeRatio, 1f),
-            Shader.TileMode.CLAMP,
-        )
-        return ScrollingTextShader(
-            textBitmap,
-            drawingBitmapWidth,
-            bitmapShader,
-            ComposeShader(bitmapShader, fadeShader, PorterDuff.Mode.DST_IN),
-        ).also { scrollingTextShaders[imageKey] = it }
     }
 
     private fun drawShape(sprite: SVGADrawerSprite, canvas: Canvas) {
@@ -1000,7 +734,7 @@ internal class SVGACanvasDrawer(videoItem: SVGAVideoEntity, val dynamicItem: SVG
         dynamicItem.dynamicDrawerSized[imageKey]?.let {
             val layoutWidth = sprite.frameEntity.layout.width
             val layoutHeight = sprite.frameEntity.layout.height
-            if (!isSafeDynamicDrawerSize(layoutWidth, layoutHeight, canvas, imageKey)) {
+            if (!isSafeDynamicDrawerSize(layoutWidth, layoutHeight, imageKey)) {
                 return@let
             }
             val frameMatrix = shareFrameMatrix(sprite.frameEntity.transform)
@@ -1026,7 +760,6 @@ internal class SVGACanvasDrawer(videoItem: SVGAVideoEntity, val dynamicItem: SVG
     private fun isSafeDynamicDrawerSize(
         width: Double,
         height: Double,
-        canvas: Canvas,
         imageKey: String
     ): Boolean {
         if (!java.lang.Double.isFinite(width) || !java.lang.Double.isFinite(height)) {
@@ -1039,19 +772,12 @@ internal class SVGACanvasDrawer(videoItem: SVGAVideoEntity, val dynamicItem: SVG
             LogUtils.warn(msg = "Skip dynamic drawer $imageKey, invalid size ${intWidth}x${intHeight}.")
             return false
         }
-        val maxCanvasWidth = canvas.maximumBitmapWidth
-            .takeIf { it > 0 }
-            ?: DEFAULT_MAX_TEMP_BITMAP_SIZE
-        val maxCanvasHeight = canvas.maximumBitmapHeight
-            .takeIf { it > 0 }
-            ?: DEFAULT_MAX_TEMP_BITMAP_SIZE
-        if (intWidth > maxCanvasWidth || intHeight > maxCanvasHeight) {
-            LogUtils.warn(
-                msg = "Skip dynamic drawer $imageKey, size ${intWidth}x${intHeight} exceeds canvas limit ${maxCanvasWidth}x${maxCanvasHeight}."
-            )
+        val limit = if (hardwareTarget) MAX_HARDWARE_BITMAP_SIZE else DEFAULT_MAX_TEMP_BITMAP_SIZE
+        if (intWidth > limit || intHeight > limit) {
+            LogUtils.warn(msg = "Skip dynamic drawer $imageKey, size ${intWidth}x${intHeight} exceeds limit $limit.")
             return false
         }
-        if (intWidth.toLong() * intHeight.toLong() * bytesPerPixel(Bitmap.Config.ARGB_8888).toLong() > MAX_TEMP_BITMAP_BYTES) {
+        if (intWidth.toLong() * intHeight * 4 > MAX_TEMP_BITMAP_BYTES) {
             LogUtils.warn(msg = "Skip dynamic drawer $imageKey, size ${intWidth}x${intHeight} exceeds memory budget.")
             return false
         }
@@ -1065,7 +791,6 @@ internal class SVGACanvasDrawer(videoItem: SVGAVideoEntity, val dynamicItem: SVG
         private val sharedPath2 = Path()
         private val sharedMatrix = Matrix()
         private val sharedMatrix2 = Matrix()
-        private val sharedMatrix3 = Matrix()
 
         private val shareMattePaint = Paint()
         private var shareMatteCanvas: Canvas? = null
@@ -1094,11 +819,6 @@ internal class SVGACanvasDrawer(videoItem: SVGAVideoEntity, val dynamicItem: SVG
         fun sharedMatrix2(): Matrix {
             sharedMatrix2.reset()
             return sharedMatrix2
-        }
-
-        fun sharedMatrix3(): Matrix {
-            sharedMatrix3.reset()
-            return sharedMatrix3
         }
 
         fun shareMattePaint(): Paint {
@@ -1150,11 +870,7 @@ internal class SVGACanvasDrawer(videoItem: SVGAVideoEntity, val dynamicItem: SVG
         }
 
         fun clear() {
-            sharedMatteBitmap?.let {
-                if (!it.isRecycled) {
-                    it.recycle()
-                }
-            }
+            // A previously recorded frame can still reference this mask after detach.
             sharedMatteBitmap = null
             shareMatteCanvas = null
         }

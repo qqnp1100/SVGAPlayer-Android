@@ -4,6 +4,89 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SvgaPlaybackTest {
+    @Test fun pacingUsesTheNextBoundaryAndSubtractsCallbackWork() {
+        val clock = SvgaPlayback(20, 20)
+        assertEquals(0L, clock.nextFrameDelayMillis(0, 1f, 60f))
+        clock.tick(0)
+        assertEquals(41L, clock.nextFrameDelayMillis(0, 1f, 60f))
+        assertEquals(36L, clock.nextFrameDelayMillis(5_000_000, 1f, 60f))
+        assertEquals(0L, clock.nextFrameDelayMillis(51_000_000, 1f, 60f))
+        clock.tick(65_000_000)
+        assertEquals(41L, clock.nextFrameDelayMillis(65_000_000, 1f, 60f))
+        clock.pause()
+        assertEquals(0L, clock.nextFrameDelayMillis(65_000_000, 1f, 60f))
+        clock.resumeAfterBuffering(120_000_000)
+        assertEquals(0L, clock.nextFrameDelayMillis(120_000_000, 1f, 60f))
+        clock.tick(133_333_334)
+        assertEquals(25L, clock.nextFrameDelayMillis(133_333_334, 1f, 60f))
+        assertEquals(0L, clock.nextFrameDelayMillis(133_333_334, 3f, 60f))
+        assertEquals(200L, clock.nextFrameDelayMillis(133_333_334, .01f, 60f))
+    }
+
+    @Test fun offVsyncDecodeCompletionDoesNotSkipTheNextPresentableFrame() {
+        val clock = SvgaPlayback(110, 55)
+        clock.tick(0)
+        clock.tick(1_000_000_000)
+        assertEquals(55, clock.frame)
+        clock.pause()
+        clock.resumeAfterBuffering(1_012_000_000)
+        // A 25 ms delay from decode completion misses the only vsync for frame 56.
+        assertEquals(0L, clock.nextFrameDelayMillis(1_012_000_000, 1f, 60f))
+        clock.tick(1_016_666_667)
+        assertFalse(clock.presentationChanged)
+        assertEquals(0L, clock.nextFrameDelayMillis(1_016_666_667, 1f, 60f))
+        clock.tick(1_033_333_334)
+        assertEquals(56, clock.frame)
+        assertTrue(clock.presentationChanged)
+    }
+
+    @Test fun pacingNeverSkipsAnAvailableDisplayFrameOrAccumulatesRoundingError() {
+        for (hz in listOf(60, 90, 120)) for (fps in listOf(20, 24, 29, 30)) {
+            for (speed in listOf(1f, 2f)) {
+                val clock = SvgaPlayback(50, fps, 2, 38, reverse = true)
+                val reference = SvgaPlayback(50, fps, 2, 38, reverse = true)
+                var earliest = 0L
+                var count = 0
+                for (vsync in 0..hz * 10) {
+                    val time = (vsync * 1_000_000_000L + hz - 1) / hz
+                    val done = reference.tick(time, 5, speed)
+                    if (time >= earliest) {
+                        assertEquals(done, clock.tick(time, 5, speed))
+                        earliest = time + clock.nextFrameDelayMillis(time, speed, hz.toFloat()) * 1_000_000
+                        count++
+                    }
+                    assertEquals("hz=$hz fps=$fps speed=$speed vsync=$vsync", reference.frame, clock.frame)
+                    assertEquals(reference.completedIterations, clock.completedIterations)
+                    if (done) break
+                }
+                assertTrue(clock.finished)
+                if (speed == 1f && fps in listOf(20, 30)) assertTrue(count < 5 * 37 * 2)
+            }
+        }
+    }
+
+    @Test fun repeatedFrameSuppressionPreservesSeekResumeLoopAndCompletion() {
+        val clock = SvgaPlayback(10, 30, 4, 4)
+        clock.tick(0, 2)
+        assertTrue(clock.presentationChanged)
+        clock.tick(1_000_000, 2)
+        assertFalse(clock.presentationChanged)
+        clock.seekFrame(4)
+        clock.tick(10_000_000, 2)
+        assertTrue(clock.presentationChanged)
+        clock.pause()
+        clock.tick(100_000_000, 2)
+        assertTrue(clock.presentationChanged)
+        assertFalse(clock.tick(133_333_333, 2))
+        assertTrue(clock.presentationChanged)
+        assertEquals(1, clock.completedIterations)
+        assertTrue(clock.tick(166_666_666, 2))
+        assertTrue(clock.presentationChanged)
+        assertEquals(0L, clock.nextFrameDelayMillis(166_666_666, 1f, 60f))
+        assertFalse(clock.tick(200_000_000, 2))
+        assertFalse(clock.presentationChanged)
+    }
+
     @Test fun bufferingResumesAtDecodeCompletionWithoutLosingTheNextVsync() {
         val clock = SvgaPlayback(90, 30)
         clock.tick(0, 1)

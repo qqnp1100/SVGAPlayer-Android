@@ -40,7 +40,13 @@ class SvgaResource private constructor(
         data.deferredImageSources.values.sumOf { it.bytes.size.toLong() } +
         (data.sharedImages?.sizeBytes ?: 0L) +
         data.frameStorageBytes + 1024
-    fun newVideoEntity(): SVGAVideoEntity = SVGAVideoEntity(data).also { it.resource = this }
+    /** Frame pacing belongs to this presentation, never to the cached resource. */
+    @JvmOverloads
+    fun newVideoEntity(matchSourceFrameRate: Boolean = true): SVGAVideoEntity =
+        SVGAVideoEntity(data).also {
+            it.resource = this
+            it.matchSourceFrameRate = matchSourceFrameRate
+        }
     fun layerSize(key: String): android.util.Size? {
         val sprite = data.spriteList.firstOrNull { it.imageKey?.removeSuffix(".matte") == key } ?: return null
         return android.util.Size(sprite.frames.maxOfOrNull { it.layout.width.toInt() } ?: 0,

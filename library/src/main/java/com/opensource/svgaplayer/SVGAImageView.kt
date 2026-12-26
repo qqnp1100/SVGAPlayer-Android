@@ -68,6 +68,7 @@ open class SVGAImageView @JvmOverloads constructor(
     var callback: SVGACallback? = null
 
     private var modernPlayback: SvgaLegacyViewSession? = null
+    internal var onPlaybackHidden: (() -> Unit)? = null
     private var mAnimator: ValueAnimator? = null
     private var mItemClickAreaListener: SVGAClickAreaListener? = null
     private var mAntiAlias = true
@@ -262,6 +263,16 @@ open class SVGAImageView @JvmOverloads constructor(
         callback?.onStep(drawable.currentFrame, percentage)
     }
 
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility != VISIBLE) onPlaybackHidden?.invoke()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility != VISIBLE) onPlaybackHidden?.invoke()
+    }
+
     override fun onVisibilityAggregated(isVisible: Boolean) {
         super.onVisibilityAggregated(isVisible)
         this.isViewVisible = isVisible
@@ -271,6 +282,8 @@ open class SVGAImageView @JvmOverloads constructor(
     }
 
     override fun onPreDraw(): Boolean {
+        // Scrolling a child entirely out of the viewport does not change its visibility flag.
+        onPlaybackHidden?.let { if (!getGlobalVisibleRect(visibleRect)) it() }
         updateRectVisible()
         return true
     }

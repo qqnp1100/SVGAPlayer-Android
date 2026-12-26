@@ -15,6 +15,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntSize
@@ -25,7 +26,7 @@ import com.opensource.svgaplayer.*
 import com.opensource.svgaplayer.coil3.*
 import com.opensource.svgaplayer.loader.*
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.collectLatest
 import kotlin.math.roundToInt
 
 enum class SvgaLoadState { EMPTY, LOADING, READY, ERROR }
@@ -59,6 +60,21 @@ class SvgaState {
 @Composable fun rememberSvgaBindings(vararg keys: Any?, block: SvgaBindings.Builder.() -> Unit): SvgaBindings =
     remember(*keys) { svgaBindings(block) }
 
+// Compose may use a virtual frame clock. Measure the callback and continuation dispatch
+// on one monotonic clock without comparing its timestamps to Compose frame times.
+internal suspend inline fun withFrameDelayMillis(
+    crossinline nanoTime: () -> Long = System::nanoTime,
+    crossinline onFrame: (Long) -> Long,
+): Long {
+    val deadline = withFrameNanos { frameTime ->
+        val started = nanoTime()
+        val waitMillis = onFrame(frameTime)
+        if (waitMillis > 0) started + waitMillis * 1_000_000L else 0L
+    }
+    if (deadline == 0L) return 0L
+    return ((deadline - nanoTime()) / 1_000_000L).coerceAtLeast(0L)
+}
+
 /** Native Compose: no AndroidView, Drawable, ValueAnimator or hidden View. */
 @Composable
 fun SvgaView(
@@ -91,6 +107,7 @@ fun SvgaView(
     bitmapConfig: android.graphics.Bitmap.Config? = null,
     skipInvisibleImages: Boolean? = null,
     renderScale: Float? = null,
+    matchSourceFrameRate: Boolean = true,
 ) {
     require(iterations >= 0 && speed > 0 && speed.isFinite())
     val context = LocalContext.current
@@ -219,6 +236,8 @@ fun SvgaView(
         }
     }
     val canPlay = visible && size.width > 0 && size.height > 0
+    val host = LocalView.current
+    val paceBySource by rememberUpdatedState(matchSourceFrameRate)
     LaunchedEffect(renderer != null, canPlay, lifecycle, iterations, state, hiddenBehavior, speed, state.revision,
         startFrame, endFrame, reverse) {
         if (renderer == null) return@LaunchedEffect
@@ -228,20 +247,36 @@ fun SvgaView(
             audio?.pause(); renderer?.pause(); return@LaunchedEffect
         }
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            val refreshRate = host.display?.refreshRate ?: 60f
             try {
-                while (isActive) {
-                    if (!state.isPlaying) { state.clock?.pause(); audio?.pause(); renderer?.pause()
-                        snapshotFlow { state.isPlaying }.first { it }
+                // A pause cancels even a long frame delay, so audio stops with the state.
+                snapshotFlow { state.isPlaying }.collectLatest { playing ->
+                    if (!playing) {
+                        state.clock?.pause(); audio?.pause(); renderer?.pause()
+                        return@collectLatest
                     }
-                    withFrameNanos { now ->
-                        val clock = state.clock ?: return@withFrameNanos
-                        val done = clock.tick(now, iterations, speed)
-                        state.currentFrame = clock.frame
-                        state.progress = clock.frame.toFloat() / (clock.frames - 1).coerceAtLeast(1)
-                        state.completedIterations = clock.completedIterations
-                        if (renderer?.hasActiveScrollingText == true) drawTime = clock.positionNanos
-                        audio?.advance(clock.frame, clock.completedIterations, speed, reverse)
-                        if (done) { state.pause(); audio?.pause(); finishedCallback() }
+                    var activating = true
+                    while (isActive) {
+                        val waitMillis = withFrameDelayMillis { now ->
+                            val clock = state.clock ?: return@withFrameDelayMillis 0L
+                            if (!state.isPlaying) return@withFrameDelayMillis 0L
+                            val done = clock.tick(now, iterations, speed)
+                            val scrolling = renderer?.bindings?.hasScrollingText == true
+                            if (activating || !paceBySource || clock.presentationChanged) {
+                                state.currentFrame = clock.frame
+                                state.progress = clock.frame.toFloat() / (clock.frames - 1).coerceAtLeast(1)
+                                state.completedIterations = clock.completedIterations
+                                audio?.advance(clock.frame, clock.completedIterations, speed, reverse)
+                            }
+                            if (renderer?.hasActiveScrollingText == true || (activating && scrolling)) {
+                                drawTime = clock.positionNanos
+                            }
+                            activating = false
+                            if (done) { state.pause(); audio?.pause(); finishedCallback() }
+                            if (paceBySource && !done && !scrolling)
+                                clock.nextFrameDelayMillis(now, speed, refreshRate) else 0L
+                        }
+                        if (waitMillis > 0) delay(waitMillis)
                     }
                 }
             } finally {

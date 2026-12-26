@@ -24,6 +24,42 @@ import org.junit.Test
 class SvgaComposeTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
+    @Test fun changingFramePacingPreservesThePreparedResourceAndPausedPosition() {
+        val state = SvgaState()
+        var paced by mutableStateOf(true)
+        var ready = 0
+        var finished = 0
+        compose.setContent {
+            SvgaView(SvgaSource.Asset("alarm.svga"), Modifier.size(120.dp), state,
+                startFrame = 2, endFrame = 9, reverse = true, iterations = 1, autoPlay = false,
+                matchSourceFrameRate = paced, onReady = { ready++ }, onFinished = { finished++ })
+        }
+        compose.waitUntil(15_000) { state.loadState == SvgaLoadState.READY }
+        compose.runOnUiThread {
+            state.seekToProgress(.5f)
+            assertEquals(5, state.currentFrame)
+            paced = false
+        }
+        compose.waitForIdle()
+        compose.runOnUiThread {
+            assertFalse(state.isPlaying)
+            assertEquals(5, state.currentFrame)
+            state.resume()
+        }
+        compose.waitUntil(5_000) { finished == 1 }
+        compose.runOnUiThread {
+            assertEquals(2, state.currentFrame)
+            paced = true
+            state.replay()
+        }
+        compose.waitUntil(5_000) { finished == 2 }
+        compose.runOnUiThread {
+            assertEquals(2, state.currentFrame)
+            assertFalse(state.isPlaying)
+            assertEquals(1, ready)
+        }
+    }
+
     @Test fun resizingKeepsTheCurrentFrameUntilNewBindingsAreReady() {
         val context = compose.activity
         val directory = java.io.File(context.cacheDir, "compose-resize-${java.util.UUID.randomUUID()}").apply { mkdirs() }
@@ -57,8 +93,16 @@ class SvgaComposeTest {
         }
         val bindings = svgaBindings { image("avatar", server.url("/avatar.png").toString()) }
         fun centerPixel(): Color {
-            val image = compose.onNodeWithTag("resize-svga").captureToImage()
-            return image.toPixelMap()[image.width / 2, image.height / 2]
+            // Capture one committed frame without waiting for a looping animation to go idle.
+            val autoAdvance = compose.mainClock.autoAdvance
+            compose.mainClock.autoAdvance = false
+            try {
+                compose.mainClock.advanceTimeByFrame()
+                val image = compose.onNodeWithTag("resize-svga").captureToImage()
+                return image.toPixelMap()[image.width / 2, image.height / 2]
+            } finally {
+                compose.mainClock.autoAdvance = autoAdvance
+            }
         }
         try {
             server.enqueue(okhttp3.mockwebserver.MockResponse().setBody(okio.Buffer().write(png(android.graphics.Color.RED))))

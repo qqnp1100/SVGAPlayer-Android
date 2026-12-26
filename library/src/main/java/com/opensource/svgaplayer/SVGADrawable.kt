@@ -55,7 +55,14 @@ class SVGADrawable(val videoItem: SVGAVideoEntity, val dynamicItem: SVGADynamicE
         updateCurrentFrame(frame, false)
         presentationTimeNanos = timeNanos
         videoItem.deferredImages?.let { it.request(frame); it.requestPrefetch() }
-        if (changed || drawer.hasActiveScrollingText) invalidateSelf()
+        if (changed || drawer.hasActiveScrollingText || (dynamicItem.hasScrollingText && !cleared && resumeText)) invalidateSelf()
+        resumeText = false
+    }
+
+    /** Refresh a moving text layer without re-requesting the same video pixels. */
+    fun advanceScrollingText(timeNanos: Long) {
+        presentationTimeNanos = timeNanos
+        if (drawer.hasActiveScrollingText) invalidateSelf()
     }
 
     /** Hold the first video frame and schedule eligible scrolling text independently. */
@@ -190,10 +197,17 @@ class SVGADrawable(val videoItem: SVGAVideoEntity, val dynamicItem: SVGADynamicE
         }
     }
 
+    private var resumeText = false
+
     /** Used by external clocks to stop scrolling work while paused or off screen. */
     fun setPlaybackActive(active: Boolean) {
         if (staticFrame) return
-        if (externalClock) { if (!active) drawer.pauseTextScrolling() }
+        if (externalClock) {
+            if (!active) {
+                resumeText = true
+                drawer.pauseTextScrolling()
+            }
+        }
         else setTextScrollEnabled(active)
     }
 

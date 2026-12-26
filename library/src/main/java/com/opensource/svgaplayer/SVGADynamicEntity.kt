@@ -37,6 +37,9 @@ class SVGADynamicEntity {
 
     internal var dynamicText: HashMap<String, String> = hashMapOf()
     internal var dynamicScrollTextSpeed: HashMap<String, Float> = hashMapOf()
+    // The text layer might first become visible on the frame we are about to draw.
+    var hasScrollingText = false
+        private set
 
     internal var dynamicTextPaint: HashMap<String, TextPaint> = hashMapOf()
 
@@ -280,7 +283,10 @@ class SVGADynamicEntity {
      */
     @Deprecated("Deprecated since 3.0.0. Set scrollPixelsPerSecond in SvgaBindings.Builder.text or use textScroll.")
     fun setDynamicTextScrollSpeed(forKey: String, speed: Float) {
-        if (dynamicScrollTextSpeed.put(forKey, speed) != speed) isTextDirty = true
+        if (dynamicScrollTextSpeed.put(forKey, speed) != speed) {
+            hasScrollingText = dynamicScrollTextSpeed.values.any { it.isFinite() && it > 0f }
+            isTextDirty = true
+        }
     }
 
     @Deprecated("Deprecated since 3.0.0. Use SvgaBindings.Builder.text(key, value, paint).")
@@ -366,6 +372,7 @@ class SVGADynamicEntity {
         this.dynamicOutImageKeyUrl.clear()
         this.dynamicText.clear()
         this.dynamicScrollTextSpeed.clear()
+        hasScrollingText = false
         this.dynamicTextPaint.clear()
         this.dynamicStaticLayoutText.clear()
         this.dynamicStaticLayoutScrollText.clear()

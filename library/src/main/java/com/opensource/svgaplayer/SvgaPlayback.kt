@@ -18,6 +18,9 @@ class SvgaPlayback(val frames: Int, val fps: Int, val startFrame: Int = 0,
         private set
     var finished = false
         private set
+    /** First tick after a reset, a new frame/iteration, or the final tick. */
+    var presentationChanged = false
+        private set
     private var previous = Long.MIN_VALUE
     private var bufferingResumedAt = Long.MIN_VALUE
     fun pause() { previous = Long.MIN_VALUE; bufferingResumedAt = Long.MIN_VALUE }
@@ -41,9 +44,38 @@ class SvgaPlayback(val frames: Int, val fps: Int, val startFrame: Int = 0,
         update()
     }
     val duration get() = (endFrame - startFrame + 1) * 1_000_000_000L / fps
+
+    /**
+     * Delay before requesting a vsync, not the time to sleep after displaying a frame.
+     * Compute each boundary from the clock, including fractional periods, late ticks and
+     * time spent processing this callback. Leave half a display period for vsync delivery.
+     */
+    fun nextFrameDelayMillis(nowNanos: Long, speed: Float, refreshRate: Float): Long {
+        // Decode completion can fall anywhere between vsyncs. Re-anchor on the next
+        // display callback before rounding the next source boundary to display ticks.
+        if (bufferingResumedAt != Long.MIN_VALUE) return 0
+        if (previous == Long.MIN_VALUE || finished || !refreshRate.isFinite() || fps * speed >= refreshRate) return 0
+        val offset = if (reverse) endFrame - frame else frame - startFrame
+        val boundary = minOf(duration, ((offset + 1L) * 1_000_000_000L + fps - 1) / fps)
+        val remaining = (boundary - positionNanos % duration) / speed.toDouble()
+        val vsync = 1_000_000_000.0 / refreshRate
+        // Aim for the first display tick that can show the new frame. Requesting half a
+        // vsync before the *source* boundary wakes a whole refresh early when out of phase.
+        // Allow 0.5 ms of jitter close to a boundary and always let tick decide the frame.
+        val ticks = kotlin.math.ceil((remaining - 500_000) / vsync)
+        if (ticks <= 1) return 0
+        val elapsed = (nowNanos - previous).coerceAtLeast(0)
+        // Even very slow playback needs to observe host visibility changes.
+        return (((ticks - 0.5) * vsync - elapsed) / 1_000_000).toLong().coerceIn(0, 200)
+    }
+
     fun tick(now: Long, iterations: Int = 0, speed: Float = 1f): Boolean {
         require(iterations >= 0 && speed > 0 && speed.isFinite())
+        presentationChanged = false
         if (finished) return false
+        val oldFrame = frame
+        val oldLoop = completedIterations
+        presentationChanged = previous == Long.MIN_VALUE
         // A callback already queued for this vsync may predate the decode completion.
         val tickTime = maxOf(now, bufferingResumedAt)
         if (previous != Long.MIN_VALUE) positionNanos += ((tickTime - previous).coerceAtLeast(0) * speed.toDouble()).toLong()
@@ -52,9 +84,12 @@ class SvgaPlayback(val frames: Int, val fps: Int, val startFrame: Int = 0,
         if (iterations > 0 && positionNanos >= duration * iterations) {
             positionNanos = duration * iterations; completedIterations = iterations
             frame = if (reverse) startFrame else endFrame; finished = true
+            presentationChanged = true
             return true
         }
-        update(); return false
+        update()
+        presentationChanged = presentationChanged || frame != oldFrame || completedIterations != oldLoop
+        return false
     }
     private fun update() {
         completedIterations = (positionNanos / duration).toInt()
